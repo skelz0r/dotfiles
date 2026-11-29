@@ -192,6 +192,16 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "matcher": "Edit|MultiEdit|Write|NotebookEdit|Bash|mcp__.*inear.*__(save|create|delete)_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "hook=~/dotfiles/claude/hooks/block-plan-only.sh; [ -x \"$hook\" ] || { echo \"Blocked: $hook is missing, so the tool call could not be checked\" >&2; exit 2; }; exec \"$hook\"",
+            "timeout": 10
+          }
+        ]
       }
     ]
   }

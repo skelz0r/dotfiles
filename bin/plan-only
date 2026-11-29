@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+#
+# plan-only - Mark a worktree as plan only, so the block-plan-only hook
+# refuses edits, commits and outbound posts made from it
+#
+
+set -euo pipefail
+
+usage() {
+  cat << EOF
+Usage: $(basename "$0") on|off|status [PATH]
+
+A worktree in plan mode is planned, never changed: while it is marked,
+the Claude Code hook claude/hooks/block-plan-only.sh refuses Edit and
+Write under it, and from a session working in it git commit, git push,
+gh pr create and comments or issues on GitHub and Linear.
+
+Commands:
+  on [PATH]      Mark the worktree holding PATH (default: current dir)
+  off [PATH]     Remove its mark: only on the order to implement
+  status [PATH]  Exit 0 and print the worktree when it is marked, else 1
+
+A primary checkout is never marked: worktrees often live under it.
+Marks of worktrees that no longer exist are ignored and dropped.
+
+State: \$PLAN_ONLY_STATE_DIR (default ~/.local/state/plan-only), one
+file per worktree holding its path.
+
+Options:
+  -h, --help  Show this help message
+EOF
+}
+
+fail() {
+  echo "plan-only: $*" >&2
+  exit 2
+}
+
+state_dir() {
+  printf '%s\n' "${PLAN_ONLY_STATE_DIR:-$HOME/.local/state/plan-only}"
+}
+
+worktree_of() {
+  local path="$1" top git_dir common_dir
+  [[ -d "$path" ]] || fail "$path is not a directory"
+  top="$(git -C "$path" rev-parse --show-toplevel 2> /dev/null)" || fail "$path is not in a git repository"
+  git_dir="$(git -C "$top" rev-parse --path-format=absolute --git-dir)"
+  common_dir="$(git -C "$top" rev-parse --path-format=absolute --git-common-dir)"
+  [[ "$git_dir" != "$common_dir" ]] || fail "$top is a primary checkout, not a worktree"
+  (cd "$top" && pwd -P)
+}
+
+marker_of() {
+  printf '%s/%s\n' "$(state_dir)" "$(printf '%s' "$1" | shasum -a 256 | cut -c1-32)"
+}
+
+main() {
+  local command="${1:-}" path="${2:-$PWD}" worktree marker
+  case "$command" in
+    -h | --help) usage; exit 0 ;;
+    on | off | status) ;;
+    *) usage >&2; exit 2 ;;
+  esac
+  [[ $# -le 2 ]] || { usage >&2; exit 2; }
+  command -v shasum > /dev/null || fail "shasum not found"
+  worktree="$(worktree_of "$path")"
+  marker="$(marker_of "$worktree")"
+  case "$command" in
+    on)
+      mkdir -p "$(state_dir)"
+      printf '%s\n' "$worktree" > "$marker"
+      echo "plan only: $worktree"
+      ;;
+    off)
+      rm -f "$marker"
+      echo "free to implement: $worktree"
+      ;;
+    status)
+      [[ -f "$marker" ]] || exit 1
+      printf '%s\n' "$worktree"
+      ;;
+  esac
+}
+
+main "$@"
