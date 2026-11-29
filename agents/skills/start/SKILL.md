@@ -6,7 +6,8 @@ description: Hand a development topic off to a fresh Claude session running in i
 # Start
 
 Counterpart of `/cleanup`: spins up a worktree for a topic and hands it to
-a new Claude session in a dedicated tab. Argument: the worktree name
+a new Claude session in a dedicated tab, or in plan mode (see Plan mode)
+a session that only plans until the user validates. Argument: the worktree name
 (ticket like `API-7345` or slug like `cnav-nir`), optionally followed by
 extra instructions. Without a name, derive a short kebab-case slug from
 the topic (2-4 words).
@@ -218,6 +219,57 @@ inside the other inherits its variable, so herdr is checked first):
    Write the key into the brief before launching (step 3): it only
    depends on the worktree name, so derive it from the name the setup
    script will produce, and check it against the real path here.
+
+## Plan mode
+
+When the caller asks for a plan only (`--plan`, or a scheduled job
+such as the meeting triage dispatching actions the user has not
+validated yet), the new session plans and never codes until the user
+says so. Everything above holds, with these changes.
+
+- Step 4: mark the worktree before launching Claude, so the
+  `block-plan-only.sh` hook refuses edits, commits, pushes and posts
+  from the very first prompt:
+
+  ```bash
+  <setup script> <name> && cd "<worktree lookup>" && plan-only on . && dclaude --brief-file <brief file>
+  ```
+
+- Step 3: the brief replaces the expected outcome and the two proofs by
+  this plan-mode block, written out in full (the new session has no
+  other copy of it):
+  - forbidden until the order to implement: editing the repository,
+    committing, pushing, opening a pull request, posting on Linear or
+    GitHub (comments, issues, statuses). The hook enforces it; reading
+    code, running read-only commands and the test suite stay allowed;
+  - the plan goes to `~/.local/state/plans/<worktree name>.md`, never
+    inside the worktree. Format of the `/plan` command: context, then
+    for a size S or M topic numbered steps naming `file:line`, the
+    tests to touch and the risks; for a size L topic a framing
+    instead: proposed split into pull requests, open questions, and
+    the offer of a `/grilling` round before planning further. Drafts
+    of comments or issues the plan calls for go at its end, ready to
+    paste;
+  - right before posting, check nothing landed meanwhile: `git fetch`,
+    `git log --all --since=<date given in the brief>` and `gh pr list
+    --search` on the topic, then `git status --porcelain` empty and
+    `git rev-list --count origin/<default>..HEAD` at 0. A topic done
+    meanwhile is posted `--status unread` with the evidence (SHA, PR)
+    and ends with `/cleanup`;
+  - post the plan on the item of the topic: `navette post --key <key>
+    --status waiting --description "$(cat <plan file>)"` with the
+    options `Implémenter`, `Poster les brouillons seulement`,
+    `Abandonner`; the first line says what is expected and that the
+    worktree is clean with 0 commit ahead;
+  - on `Implémenter`: `plan-only off .`, then `/implement-plan <plan
+    file>`, then the normal end of a topic (atomic commits, PR or
+    direct push, `codex-review`, `pr-proof`, item updated as in step 3);
+  - on `Poster les brouillons seulement`: `plan-only off .`, post the
+    drafts as written in the plan, then `/cleanup`;
+  - on `Abandonner`: `/cleanup`, which drops the mark with the worktree;
+  - any other text: append it to the plan file as the answer to its
+    questions, run `/replan <plan file>`, then
+    post the new plan the same way.
 
 ## Report
 
