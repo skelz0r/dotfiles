@@ -8,6 +8,7 @@ bin/gactions
 
 # Local overrides
 *.local
+.ags.local.yml
 
 # Temp files
 *.tmp

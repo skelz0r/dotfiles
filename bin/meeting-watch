@@ -1,0 +1,322 @@
+#!/usr/bin/env bash
+#
+# meeting-watch - List the new meeting exports to triage (ags precheck),
+# rename them and print them without their inline images
+#
+
+set -euo pipefail
+
+MAX_PER_RUN=3
+SUMMARY_WAIT_SECONDS=$((24 * 3600))
+NAME_PATTERN='^[a-z0-9]+(-[a-z0-9]+)*$'
+
+usage() {
+  cat << EOF
+Usage: $(basename "$0") [COMMAND] [OPTIONS]
+
+Watches the Markdown exports of a meeting recorder in \$MEETING_WATCH_DIR
+(default: \$HOME/share/meetings). A meeting is identified by its
+"**Date:**" and "**Duration:**" lines, never by its file name, which
+the recorder reuses and the user renames.
+
+Commands:
+  (none)                     ags precheck: print at most $MAX_PER_RUN meetings
+                             to triage, oldest first, one TSV line each
+  rename FILE CONTEXT SUBJECT [--dry-run]
+                             Rename FILE to YYYY-MM-DD-CONTEXT-SUBJECT.md,
+                             the date taken from its Date line; CONTEXT and
+                             SUBJECT in ASCII kebab-case; never overwrites
+  show FILE                  Print FILE up to its inline images
+
+Precheck lines (path absolute):
+
+  new         PATH  DATE  DURATION  WORDS   a meeting never seen, with notes
+  no-summary  PATH  DATE  DURATION  WORDS   one without notes after 24 h
+  resummary   PATH  DATE  DURATION  WORDS   a new export, with notes, of a
+                                            meeting first seen without
+  conflict    PATH                          a sync conflict copy
+  undated     PATH                          a .md without a Date line
+
+Handled without a run, and only listed on the skip line:
+  - another export of a known meeting: renamed <known name>-reexport.md;
+  - a meeting with an empty transcript: renamed <name>-vide.md;
+  - a meeting without notes for less than 24 h: left for later.
+
+State in \$AGS_JOB_STATE_DIR (known: key and file name of each meeting,
+noted: files already reported), new version written to
+\$AGS_STAGED_STATE_DIR. A meeting renamed since is found again by its
+key. The first run records every meeting as known and lists none.
+
+Exit codes: 0 something to triage, 1 nothing (ags skips the run),
+2 error.
+
+Options:
+  -h, --help  Show this help message
+EOF
+}
+
+fail() {
+  echo "meeting-watch: $*" >&2
+  exit 2
+}
+
+meetings_dir() {
+  local dir="${MEETING_WATCH_DIR:-$HOME/share/meetings}"
+  [[ -d "$dir" ]] || fail "$dir is not a directory"
+  (cd "$dir" && pwd -P)
+}
+
+metadata() {
+  awk '
+    /^\*\*Date:\*\*/ && date == "" { sub(/^\*\*Date:\*\*[ \t]*/, ""); date = $0 }
+    /^\*\*Duration:\*\*/ && duration == "" { sub(/^\*\*Duration:\*\*[ \t]*/, ""); duration = $0 }
+    /^\*\*Words:\*\*/ && words == "" { sub(/^\*\*Words:\*\*[ \t]*/, ""); words = $0 }
+    /^## Raw Transcript/ { in_transcript = 1; next }
+    in_transcript && (/^---[ \t]*$/ || /data:image/) { exit }
+    in_transcript && /[^ \t]/ { spoken = 1; next }
+    /^## / { in_notes = 1; next }
+    in_notes && /[^ \t]/ && !/^---[ \t]*$/ { notes = 1 }
+    END {
+      gsub(/\t/, " ", date); gsub(/\t/, " ", duration); gsub(/\t/, " ", words)
+      if (date == "") date = "-"
+      if (duration == "") duration = "-"
+      if (words == "") words = "-"
+      empty = (words == "0" || !spoken) ? "empty" : "spoken"
+      printf "%s\t%s\t%s\t%s\t%s\n", date, duration, words, (notes ? "notes" : "bare"), empty
+    }' "$1"
+}
+
+iso_date() {
+  local day month year
+  read -r day month year _ <<< "$1"
+  month="$(awk -v m="$month" 'BEGIN {
+    split("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec", names, " ")
+    for (i = 1; i <= 12; i++) if (substr(m, 1, 3) == names[i]) printf "%02d", i
+  }')"
+  [[ "$day" =~ ^[0-9]{1,2}$ && -n "$month" && "$year" =~ ^[0-9]{4}$ ]] || return 1
+  printf '%s-%s-%02d\n' "$year" "$month" "$((10#$day))"
+}
+
+mtime() {
+  stat -c %Y "$1" 2> /dev/null || stat -f %m "$1"
+}
+
+inode() {
+  stat -c %i "$1" 2> /dev/null || stat -f %i "$1"
+}
+
+free_name() {
+  local dir="$1" base="$2" candidate n=2
+  candidate="$base.md"
+  while [[ -e "$dir/$candidate" ]]; do
+    candidate="$base-$n.md"
+    n=$((n + 1))
+  done
+  printf '%s\n' "$candidate"
+}
+
+move_aside() {
+  local dir="$1" from="$2" base="$3" to
+  to="$(free_name "$dir" "$base")"
+  mv -n "$dir/$from" "$dir/$to"
+  [[ ! -e "$dir/$from" ]] || fail "could not rename $from"
+  printf '%s\n' "$to"
+}
+
+scan() {
+  local dir="$1" name date duration words notes empty
+  while IFS= read -r name; do
+    case "$name" in
+      .* | *.sync-conflict-*) continue ;;
+    esac
+    IFS=$'\t' read -r date duration words notes empty < <(metadata "$dir/$name")
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$date|$duration" "$date" "$duration" "$words" "$notes" "$empty" "$(inode "$dir/$name")"
+  done < <(cd "$dir" && find . -maxdepth 1 -type f -name '*.md' | sed 's#^\./##' | LC_ALL=C sort)
+}
+
+already_set_aside() {
+  [[ "$1" =~ -(reexport|vide|resume)(-[0-9]+)?\.md$ ]]
+}
+
+precheck() {
+  [[ -n "${AGS_JOB_STATE_DIR:-}" && -d "$AGS_JOB_STATE_DIR" ]] || fail "AGS_JOB_STATE_DIR is not a directory"
+  [[ -n "${AGS_STAGED_STATE_DIR:-}" && -d "$AGS_STAGED_STATE_DIR" ]] || fail "AGS_STAGED_STATE_DIR is not a directory"
+  local dir work first_run=false now
+  dir="$(meetings_dir)"
+  now="$(date +%s)"
+  work="$(mktemp -d)"
+  WORK="$work"
+  trap 'rm -rf "$WORK"' EXIT
+  [[ -f "$AGS_JOB_STATE_DIR/known" ]] || first_run=true
+  cp "$AGS_JOB_STATE_DIR/known" "$work/known" 2> /dev/null || : > "$work/known"
+  cp "$AGS_JOB_STATE_DIR/noted" "$work/noted" 2> /dev/null || : > "$work/noted"
+  scan "$dir" > "$work/files"
+
+  local name key date duration words notes empty inode rows="$work/rows" handled="$work/handled"
+  : > "$rows"
+  : > "$handled"
+
+  while IFS= read -r name; do
+    grep -qxF "$name" "$work/noted" && continue
+    printf '%s\n' "$name" >> "$work/noted"
+    $first_run || printf 'conflict\t%s/%s\n' "$dir" "$name" >> "$rows"
+  done < <(cd "$dir" && find . -maxdepth 1 -type f -name '*.sync-conflict-*' | sed 's#^\./##' | LC_ALL=C sort)
+
+  while IFS= read -r name; do
+    grep -qxF "$name" "$work/noted" && continue
+    printf '%s\n' "$name" >> "$work/noted"
+    $first_run || printf 'undated\t%s/%s\n' "$dir" "$name" >> "$rows"
+  done < <(awk -F '\t' '$3 == "-" { print $1 }' "$work/files")
+
+  awk -F '\t' '$3 != "-"' "$work/files" > "$work/dated"
+
+  if $first_run; then
+    awk -F '\t' '!seen[$2]++ { print $2 "\t" $1 "\t" $8 }' "$work/dated" > "$work/known"
+    awk -F '\t' 'seen[$2]++ { print $1 }' "$work/dated" >> "$work/noted"
+    sort -u "$work/noted" -o "$work/noted"
+    cp "$work/known" "$work/noted" "$AGS_STAGED_STATE_DIR/"
+    echo "first run: $(grep -c . "$work/known" || true) meetings recorded, none triaged"
+    exit 1
+  fi
+
+  local known_name known_inode known_notes found candidate
+  while IFS=$'\t' read -r key known_name known_inode; do
+    [[ -n "$key" ]] || continue
+    awk -F '\t' -v k="$key" '$2 == k' "$work/dated" > "$work/same"
+    [[ -s "$work/same" ]] || continue
+    found="$(awk -F '\t' -v i="$known_inode" '$8 == i { print $1; exit }' "$work/same")"
+    [[ -n "$found" ]] || found="$(awk -F '\t' -v n="$known_name" '$1 == n { print $1; exit }' "$work/same")"
+    [[ -n "$found" ]] || found="$(awk -F '\t' 'FILENAME == ARGV[1] { noted[$0] = 1; next } !($1 in noted) { print $1; exit }' "$work/noted" "$work/same")"
+    [[ -n "$found" ]] || continue
+    known_name="$found"
+    known_inode="$(awk -F '\t' -v n="$known_name" '$1 == n { print $8 }' "$work/same")"
+    printf '%s\t%s\t%s\n' "$key" "$known_name" "$known_inode" >> "$work/known.now"
+    known_notes="$(awk -F '\t' -v n="$known_name" '$1 == n { print $6 }' "$work/same")"
+    while IFS=$'\t' read -r name _ date duration words notes empty _; do
+      [[ "$name" != "$known_name" ]] || continue
+      grep -qxF "$name" "$work/noted" && continue
+      if already_set_aside "$name"; then
+        printf '%s\n' "$name" >> "$work/noted"
+        continue
+      fi
+      if [[ "$known_notes" == "bare" && "$notes" == "notes" ]]; then
+        candidate="$(move_aside "$dir" "$name" "${known_name%.md}-resume")"
+        printf 'resummary\t%s/%s\t%s\t%s\t%s\n' "$dir" "$candidate" "$date" "$duration" "$words" >> "$rows"
+      else
+        candidate="$(move_aside "$dir" "$name" "${known_name%.md}-reexport")"
+        printf 'reexport %s -> %s\n' "$name" "$candidate" >> "$handled"
+      fi
+      printf '%s\n' "$candidate" >> "$work/noted"
+    done < "$work/same"
+  done < <(cat "$work/known")
+  : >> "$work/known.now"
+  awk -F '\t' 'FILENAME == ARGV[1] { seen[$1] = 1; print; next } !($1 in seen)' "$work/known.now" "$work/known" > "$work/known.new"
+  mv "$work/known.new" "$work/known"
+
+  local waiting=0 to_triage="$work/to-triage"
+  : > "$to_triage"
+  awk -F '\t' 'FILENAME == ARGV[1] { known[$1] = 1; next } !($2 in known) && !seen[$2]++' "$work/known" "$work/dated" > "$work/unknown"
+  while IFS=$'\t' read -r name key date duration words notes empty inode; do
+    if [[ "$empty" == "empty" ]]; then
+      if already_set_aside "$name"; then
+        candidate="$name"
+      else
+        candidate="$(move_aside "$dir" "$name" "${name%.md}-vide")"
+        printf 'empty %s -> %s\n' "$name" "$candidate" >> "$handled"
+      fi
+      printf '%s\t%s\t%s\n' "$key" "$candidate" "$inode" >> "$work/known"
+      continue
+    fi
+    if [[ "$notes" == "bare" ]] && (( now - $(mtime "$dir/$name") < SUMMARY_WAIT_SECONDS )); then
+      waiting=$((waiting + 1))
+      continue
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(iso_date "$date" || echo 9999)" "$name" "$key" "$date" "$duration" "$words|$notes" "$inode" >> "$to_triage"
+  done < "$work/unknown"
+
+  local category kept=0 skipped=0
+  while IFS=$'\t' read -r _ name key date duration words inode; do
+    if (( kept >= MAX_PER_RUN )); then
+      skipped=$((skipped + 1))
+      continue
+    fi
+    category=new
+    [[ "${words#*|}" == "notes" ]] || category=no-summary
+    printf '%s\t%s/%s\t%s\t%s\t%s\n' "$category" "$dir" "$name" "$date" "$duration" "${words%|*}" >> "$rows"
+    printf '%s\t%s\t%s\n' "$key" "$name" "$inode" >> "$work/known"
+    kept=$((kept + 1))
+  done < <(LC_ALL=C sort -t $'\t' -k1,1 -k2,2 "$to_triage")
+
+  sort -u "$work/noted" -o "$work/noted"
+  cp "$work/known" "$work/noted" "$AGS_STAGED_STATE_DIR/"
+
+  if [[ ! -s "$rows" ]]; then
+    printf 'nothing to triage (%s set aside, %s waiting for notes)\n' "$(grep -c . "$handled" || true)" "$waiting"
+    cat "$handled"
+    exit 1
+  fi
+  cat "$rows"
+  (( skipped == 0 )) || printf 'later\t%s more meetings left for the next run\n' "$skipped"
+}
+
+inside_dir() {
+  local dir file
+  dir="$(meetings_dir)"
+  [[ -f "$1" ]] || fail "$1 is not a file"
+  file="$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")"
+  [[ "$(dirname "$file")" == "$dir" ]] || fail "$1 is not in $dir"
+  printf '%s\n' "$file"
+}
+
+rename_meeting() {
+  local dry_run=false args=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --dry-run) dry_run=true ;;
+      -h | --help) usage; exit 0 ;;
+      *) args+=("$1") ;;
+    esac
+    shift
+  done
+  [[ ${#args[@]} -eq 3 ]] || { usage >&2; exit 2; }
+  local file context="${args[1]}" subject="${args[2]}" date day target
+  file="$(inside_dir "${args[0]}")"
+  [[ "$context" =~ $NAME_PATTERN ]] || fail "context '$context' is not ASCII kebab-case"
+  [[ "$subject" =~ $NAME_PATTERN ]] || fail "subject '$subject' is not ASCII kebab-case"
+  date="$(metadata "$file" | cut -f1)"
+  [[ -n "$date" ]] || fail "$(basename "$file") has no Date line"
+  day="$(iso_date "$date")" || fail "unreadable date '$date'"
+  target="$(dirname "$file")/$day-$context-$subject.md"
+  [[ "$target" != "$file" ]] || { printf '%s\n' "$target"; exit 0; }
+  [[ ! -e "$target" ]] || fail "$(basename "$target") already exists, choose another subject"
+  if $dry_run; then
+    printf 'would rename %s -> %s\n' "$(basename "$file")" "$(basename "$target")"
+    exit 0
+  fi
+  mv -n "$file" "$target"
+  [[ -e "$target" && ! -e "$file" ]] || fail "could not rename $(basename "$file")"
+  printf '%s\n' "$target"
+}
+
+show_meeting() {
+  [[ $# -eq 1 ]] || { usage >&2; exit 2; }
+  local file
+  file="$(inside_dir "$1")"
+  awk '
+    /data:image/ { exit }
+    /^## Raw Transcript/ { in_transcript = 1 }
+    in_transcript && /^---[ \t]*$/ { exit }
+    { print }' "$file"
+}
+
+main() {
+  case "${1:-}" in
+    -h | --help) usage ;;
+    "") precheck ;;
+    rename) shift; rename_meeting "$@" ;;
+    show) shift; show_meeting "$@" ;;
+    *) usage >&2; exit 2 ;;
+  esac
+}
+
+main "$@"
