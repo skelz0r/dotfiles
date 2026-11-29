@@ -18,3 +18,9 @@ jobs:
     precheck: bin/review-watch
     prompt_file: .ags/review-watch.md
     command: review-tabs
+
+  meeting-watch:
+    schedule: "*/10 * * * *"
+    catch_up: never
+    precheck: bin/meeting-watch
+    prompt_file: .ags/meeting-watch.md
