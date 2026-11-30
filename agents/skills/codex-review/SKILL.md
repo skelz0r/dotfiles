@@ -187,8 +187,9 @@ target's: edit the combined message so the reason ends up as a paragraph of the 
 the history keeps why the code is shaped that way without keeping the detour.
 
 The branch history then folds itself back into clean commits with
-`git rebase -i --autosquash <base>` (or the `tidy-commits` skill), each fix landing in the commit
-that wrote the bug, so the reviewer reads the right code once instead of a defect and its patch. A
+`git rebase -i --autosquash $(git merge-base HEAD origin/<default>)` (or the `tidy-commits` skill),
+never onto a freshly fetched default branch, which would rebase the branch as a side effect, each
+fix landing in the commit that wrote the bug, so the reviewer reads the right code once instead of a defect and its patch. A
 single commit mixing fixes for code written in several commits cannot be redistributed without
 splitting it by hand, file by file and hunk by hunk.
 

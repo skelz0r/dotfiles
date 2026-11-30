@@ -66,6 +66,16 @@ cannot see.
 - Never commit files you didn't write nor edit: there is other agent's work
 - Use `git mv` to preserve history
 - When rebasing, double check of you did not drop anything
+- Rebase a pull request onto the default branch only on a conflict,
+  when GitHub requires it (`BEHIND`), when the branch needs something
+  that landed there (code, migration, schema) or is stacked, or when
+  asked. A branch merely behind is pushed and merged as is: the default
+  branch's CI checks the integration, and a catch-up rebase reruns the
+  whole CI for nothing, again at every merge when agents run in parallel
+- Autosquash onto the merge base
+  (`git rebase -i --autosquash $(git merge-base HEAD origin/<default>)`),
+  never onto a freshly fetched default branch: that rebases the branch
+  as a side effect
 - When code is unclear/illogical, read its commit messages to understand
     context (title first, then description if needed)
 

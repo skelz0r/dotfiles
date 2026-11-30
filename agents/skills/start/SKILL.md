@@ -106,8 +106,10 @@ inside the other inherits its variable, so herdr is checked first):
    - the points left to the new session's judgment, stated as such;
    - constraints from the project's CLAUDE.md that are easy to miss
      (e.g. SDK regeneration, generated files not to edit by hand);
-   - a first step: update the branch onto `origin/<default>` (fetch, then
-     rebase when a reused branch lags behind) before any change;
+   - for a reused branch only, a first step: fetch and rebase it onto
+     `origin/<default>` before any change; a new worktree already starts
+     from the up-to-date default branch, and later catch-up rebases
+     follow the global CLAUDE.md rule;
    - the cases the user gave to cover, listed as cases to test; no other
      testing instruction, the global CLAUDE.md sets the policy;
    - the expected outcome: atomic commits, PR against the base branch,

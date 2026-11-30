@@ -8,7 +8,7 @@ the code. Nothing is estimated or typed from memory.
 The guide describes one commit: the head of the pushed branch.
 
 ```bash
-git fetch && git rev-parse HEAD @{u}      # both must match, else push or rebase first
+git fetch && git rev-parse HEAD @{u}      # both must match, else push first
 gh pr view <n> --json title,url,commits,additions,deletions,changedFiles
 ```
 
