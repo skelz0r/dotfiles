@@ -153,6 +153,12 @@ cannot see.
 - A project's `local-ci` keeps the wait out of its timeout with
   `--wait-file`; a project with a heavy local CI not yet on `ci-slot`
   is a gap to raise
+- Every step has a timeout: `ci-slot run` kills it after 30 min by
+  default (exit 124, the slot wait left out). A step known to be fast
+  (lint, unit tests) declares a tight one, `--timeout 2m`: an iOS unit
+  run waiting on a shut down simulator once held 8 cores for 86 min
+  at 0% CPU without a word. A heavy step a project runs outside
+  `ci-slot` or its `local-ci` without a timeout is a gap to raise
 
 ## Personal data
 
