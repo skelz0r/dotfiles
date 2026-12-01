@@ -174,8 +174,9 @@ drop_dead_entries() {
   local entry
   for entry in "$HOLDERS_DIR"/* "$QUEUE_DIR"/*; do
     [[ -f "$entry" ]] || continue
-    load_entry "$entry" || continue
-    alive "$ENTRY_PID" || rm -f "$entry"
+    if ! load_entry "$entry" || ! alive "$ENTRY_PID"; then
+      rm -f "$entry"
+    fi
   done
 }
 
