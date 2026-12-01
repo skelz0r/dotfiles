@@ -7,11 +7,6 @@ jobs:
     precheck: bin/cve-watch
     prompt_file: .ags/cve-watch.md
 
-  ags-doctor:
-    schedule: "30 * * * *"
-    precheck: bin/ags-doctor-watch
-    prompt_file: .ags/ags-doctor.md
-
   review-watch:
     schedule: "*/10 * * * *"
     catch_up: never
