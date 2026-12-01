@@ -180,3 +180,70 @@ stays_absent() {
   }
   finishes_within 12 crowd
 }
+
+machine_load() {
+  stub sysctl "case \"\$*\" in *loadavg*) echo \"{ $1 $1 $1 }\" ;; *) echo 4 ;; esac"
+}
+
+busy() {
+  "$SLOT" run -w 10 -n light "$@" -- bash -c 'i=0; while ((i < 30000)); do i=$((i + 1)); done' 2> /dev/null
+}
+
+hold_light() {
+  "$SLOT" run -w 10 -n light "$@" -- bash -c "touch $WORK/light.started; until [ -f $WORK/release-a ]; do sleep 0.05; done" 2> /dev/null &
+}
+
+@test "a step that used less than it declared is admitted by what it really used" {
+  export CI_SLOT_OBSERVED_MIN_SECONDS=0
+  machine_load 0.50
+  busy; busy; busy
+  hold_light
+  wait_for "$WORK/light.started"
+  hold b 6
+  wait_for "$WORK/b.started"
+  run "$SLOT" status
+  [[ "$output" == *"declared 10"* ]]
+}
+
+@test "a step is not admitted below its declared weight before it was seen running" {
+  export CI_SLOT_OBSERVED_MIN_SECONDS=0
+  machine_load 0.50
+  busy
+  hold_light
+  wait_for "$WORK/light.started"
+  hold b 6
+  stays_absent "$WORK/b.started"
+}
+
+@test "a step that only holds the room while its work runs elsewhere keeps its declared weight" {
+  export CI_SLOT_OBSERVED_MIN_SECONDS=0
+  machine_load 0.50
+  for run in 1 2 3; do
+    "$SLOT" run -w 10 -n light -- sleep 0.3 2> /dev/null
+  done
+  hold_light
+  wait_for "$WORK/light.started"
+  hold b 6
+  stays_absent "$WORK/b.started"
+}
+
+@test "a step run with --declared keeps its declared weight whatever it used" {
+  export CI_SLOT_OBSERVED_MIN_SECONDS=0
+  machine_load 0.50
+  busy; busy; busy
+  hold_light --declared
+  wait_for "$WORK/light.started"
+  hold b 6
+  stays_absent "$WORK/b.started"
+}
+
+@test "runs ending on a saturated machine are not learned" {
+  export CI_SLOT_OBSERVED_MIN_SECONDS=0
+  machine_load 20.00
+  busy; busy; busy
+  machine_load 0.50
+  hold_light
+  wait_for "$WORK/light.started"
+  hold b 6
+  stays_absent "$WORK/b.started"
+}

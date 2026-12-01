@@ -16,9 +16,15 @@ NC='\033[0m'
 STATE_DIR="${CI_SLOT_STATE_DIR:-$HOME/.local/state/ci-slot}"
 HOLDERS_DIR="$STATE_DIR/holders"
 QUEUE_DIR="$STATE_DIR/queue"
+OBSERVED_DIR="$STATE_DIR/observed"
 LOCK_DIR="$STATE_DIR/lock"
 POLL_SECONDS="${CI_SLOT_POLL_SECONDS:-1}"
 WAITING_NOTICE_SECONDS=60
+OBSERVED_SMOOTHING_PERCENT=30
+OBSERVED_MIN_SAMPLES=3
+OBSERVED_MIN_SECONDS="${CI_SLOT_OBSERVED_MIN_SECONDS:-5}"
+OBSERVED_MARGIN_PERCENT=125
+OBSERVED_MIN_CORES_MILLI=100
 
 usage() {
   cat << EOF
@@ -43,10 +49,23 @@ Options of run:
   --wait-file PATH      Write "<wait start epoch>" when waiting starts,
                         then "<wait start epoch> <acquired epoch>", so
                         a caller can keep the wait out of its timeout
+  --declared            Always admit with the declared weight, never the
+                        observed one: for a step that only holds the room
+                        while its work runs elsewhere
   -h, --help            Show this help message
 
 A run started from within another run (CI_SLOT_HELD set) does not wait:
 the outer run already holds the room.
+
+A step that already ran successfully 3 times is admitted with the cores
+it really used (CPU time of the command and its descendants over wall
+time, smoothed, plus 25%), never more than its declared weight. Steps
+are remembered per project, name and declared weight, the worktree's
+name left out, so the worktrees of a project learn together. Not
+learned: runs shorter than 5 seconds, runs using under 0.1 core (they
+hold the room for work running elsewhere, like simulators), and runs
+ending while the load is above the core count (starved, they would
+look lighter than they are).
 
 A step waits while the 1 minute load stays above CI_SLOT_MAX_LOAD, so
 heavy work started outside ci-slot (Xcode builds, dev servers) is
@@ -57,6 +76,8 @@ Environment:
   CI_SLOT_MAX_LOAD     1 minute load above which nothing starts
                        (default: twice the cores, 0 disables)
   CI_SLOT_STATE_DIR    State (default: ~/.local/state/ci-slot)
+  CI_SLOT_OBSERVED_MIN_SECONDS
+                       Shortest run learned (default: 5)
 
 Exit codes: the status of COMMAND, 2 on a usage error.
 EOF
@@ -93,6 +114,10 @@ load_1min() {
   else
     sysctl -n vm.loadavg | tr -d '{}' | awk '{print $1}'
   fi
+}
+
+machine_saturated() {
+  awk -v load="$(load_1min)" -v cores="$(cpu_count)" 'BEGIN { exit !(load > cores) }'
 }
 
 load_too_high() {
@@ -227,6 +252,7 @@ write_entry() {
   {
     echo "pid=$$"
     echo "weight=$WEIGHT"
+    echo "declared=$DECLARED_WEIGHT"
     echo "name=$NAME"
     echo "since=$(date +%s)"
     echo "cwd=$PWD"
@@ -235,6 +261,91 @@ write_entry() {
 
 TICKET=""
 HOLDING=false
+
+now_millis() {
+  if [[ -n "${EPOCHREALTIME:-}" ]]; then
+    local micros="${EPOCHREALTIME//[!0-9]/}"
+    echo $((10#$micros / 1000))
+  else
+    echo $(($(date +%s) * 1000))
+  fi
+}
+
+duration_millis() {
+  [[ "$1" =~ ^([0-9]+)m([0-9]+)[.,]([0-9]+)s$ ]] || { echo 0; return; }
+  local fraction="${BASH_REMATCH[3]}000"
+  echo $((10#${BASH_REMATCH[1]} * 60000 + 10#${BASH_REMATCH[2]} * 1000 + 10#${fraction:0:3}))
+}
+
+read_children_cpu_millis() {
+  local file="$STATE_DIR/times.$$" user sys
+  times > "$file"
+  { read -r _; read -r user sys; } < "$file"
+  rm -f "$file"
+  CHILDREN_CPU_MILLIS=$(($(duration_millis "$user") + $(duration_millis "$sys")))
+}
+
+observed_key() {
+  local common worktree project step="$NAME"
+  common="$(git rev-parse --path-format=absolute --git-common-dir 2> /dev/null || true)"
+  worktree="$(git rev-parse --show-toplevel 2> /dev/null || true)"
+  if [[ -n "$common" && -n "$worktree" ]]; then
+    project="${common%/.git}"
+    [[ "$worktree" == "$project" ]] || step="${step//"${worktree##*/}"/}"
+  else
+    project="$PWD"
+  fi
+  step="$(printf '%s' "$step" | tr -s ' ')"
+  OBSERVED_LABEL="${project##*/}: $step"
+  OBSERVED_FILE="$OBSERVED_DIR/$(printf '%s|%s|%s' "$project" "$step" "$DECLARED_WEIGHT" | cksum | cut -d' ' -f1)"
+}
+
+read_observed() {
+  OBSERVED_CORES_MILLI=0
+  OBSERVED_SAMPLES=0
+  local key value
+  {
+    while IFS='=' read -r key value; do
+      [[ "$value" =~ ^[0-9]+$ ]] || continue
+      case "$key" in
+        cores_milli) OBSERVED_CORES_MILLI="$value" ;;
+        samples) OBSERVED_SAMPLES="$value" ;;
+      esac
+    done < "$OBSERVED_FILE"
+  } 2> /dev/null || true
+}
+
+observed_weight() {
+  read_observed
+  ((OBSERVED_SAMPLES >= OBSERVED_MIN_SAMPLES)) || { echo "$DECLARED_WEIGHT"; return; }
+  local weight=$(((OBSERVED_CORES_MILLI * OBSERVED_MARGIN_PERCENT / 100 + 999) / 1000))
+  ((weight >= 1)) || weight=1
+  ((weight <= DECLARED_WEIGHT)) || weight="$DECLARED_WEIGHT"
+  echo "$weight"
+}
+
+record_observation() {
+  local wall_millis="$1" cpu_millis="$2" sample average
+  ((wall_millis >= OBSERVED_MIN_SECONDS * 1000)) || return 0
+  sample=$((cpu_millis * 1000 / wall_millis))
+  ((sample >= OBSERVED_MIN_CORES_MILLI)) || return 0
+  ! machine_saturated || return 0
+  mkdir -p "$OBSERVED_DIR"
+  take_lock
+  read_observed
+  if ((OBSERVED_SAMPLES == 0)); then
+    average="$sample"
+  else
+    average=$((OBSERVED_CORES_MILLI + (sample - OBSERVED_CORES_MILLI) * OBSERVED_SMOOTHING_PERCENT / 100))
+  fi
+  {
+    echo "cores_milli=$average"
+    echo "samples=$((OBSERVED_SAMPLES + 1))"
+    echo "step=$OBSERVED_LABEL"
+  } > "$OBSERVED_FILE.$$"
+  mv "$OBSERVED_FILE.$$" "$OBSERVED_FILE"
+  release_lock
+}
 
 leave() {
   [[ -n "$TICKET" ]] || return 0
@@ -287,11 +398,13 @@ run_command() {
   WEIGHT=1
   NAME=""
   WAIT_FILE=""
+  LEARN=true
   while [[ $# -gt 0 ]]; do
     case "$1" in
       -w | --weight) [[ $# -ge 2 ]] || die_usage "$1 needs a value"; WEIGHT="$2"; shift 2 ;;
       -n | --name) [[ $# -ge 2 ]] || die_usage "$1 needs a value"; NAME="$2"; shift 2 ;;
       --wait-file) [[ $# -ge 2 ]] || die_usage "$1 needs a value"; WAIT_FILE="$2"; shift 2 ;;
+      --declared) LEARN=false; shift ;;
       -h | --help) usage; exit 0 ;;
       --) shift; break ;;
       *) die_usage "Unknown option: $1" ;;
@@ -308,15 +421,34 @@ run_command() {
 
   CAPACITY="$(capacity)"
   ((WEIGHT <= CAPACITY)) || WEIGHT="$CAPACITY"
+  DECLARED_WEIGHT="$WEIGHT"
+  if [[ "$LEARN" == true ]]; then
+    observed_key
+    WEIGHT="$(observed_weight)"
+  fi
 
   trap leave EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
   wait_for_room
 
-  local status=0
-  CI_SLOT_HELD=1 CI_SLOT_WEIGHT="$WEIGHT" "$@" || status=$?
+  local status=0 started_millis cpu_before
+  read_children_cpu_millis
+  cpu_before="$CHILDREN_CPU_MILLIS"
+  started_millis="$(now_millis)"
+  CI_SLOT_HELD=1 CI_SLOT_WEIGHT="$DECLARED_WEIGHT" "$@" || status=$?
+  read_children_cpu_millis
+  [[ "$status" != 0 || "$LEARN" != true ]] || record_observation "$(($(now_millis) - started_millis))" "$((CHILDREN_CPU_MILLIS - cpu_before))"
   exit "$status"
+}
+
+print_entry() {
+  local weight declared observed=""
+  weight="$(field "$1" weight)"
+  declared="$(field "$1" declared)"
+  [[ -z "$declared" || "$declared" == "$weight" ]] || observed="  [observed, declared $declared]"
+  printf '  %3s  %5ss  pid %-7s %s  (%s)%s\n' "$weight" "$(($2 - $(field "$1" since)))" \
+    "$(field "$1" pid)" "$(field "$1" name)" "$(field "$1" cwd)" "$observed"
 }
 
 status_command() {
@@ -331,14 +463,12 @@ status_command() {
   echo "running:"
   for entry in "$HOLDERS_DIR"/*; do
     [[ -f "$entry" ]] || continue
-    printf '  %3s  %5ss  pid %-7s %s  (%s)\n' "$(field "$entry" weight)" "$((now - $(field "$entry" since)))" \
-      "$(field "$entry" pid)" "$(field "$entry" name)" "$(field "$entry" cwd)"
+    print_entry "$entry" "$now"
   done
   echo "waiting:"
   for entry in "$QUEUE_DIR"/*; do
     [[ -f "$entry" ]] || continue
-    printf '  %3s  %5ss  pid %-7s %s  (%s)\n' "$(field "$entry" weight)" "$((now - $(field "$entry" since)))" \
-      "$(field "$entry" pid)" "$(field "$entry" name)" "$(field "$entry" cwd)"
+    print_entry "$entry" "$now"
   done
 }
 
