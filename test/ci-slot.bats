@@ -167,3 +167,16 @@ stays_absent() {
   done
   [ "$(ls "$WORK" | grep -c '^ran-')" -eq 60 ]
 }
+
+@test "forty runs waiting together fill the free room within seconds" {
+  export CI_SLOT_CAPACITY=28
+  export CI_SLOT_POLL_SECONDS=1
+  crowd() {
+    local run
+    for run in $(seq 40); do
+      "$SLOT" run -w 1 -- sleep 2 2> /dev/null &
+    done
+    wait
+  }
+  finishes_within 12 crowd
+}

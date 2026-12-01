@@ -147,14 +147,35 @@ release_lock() {
 }
 
 field() {
-  sed -n "s/^$2=//p" "$1" 2> /dev/null | head -1
+  local key value
+  {
+    while IFS='=' read -r key value; do
+      [[ "$key" != "$2" ]] || { printf '%s\n' "$value"; return 0; }
+    done < "$1"
+  } 2> /dev/null || true
+}
+
+load_entry() {
+  ENTRY_PID=""
+  ENTRY_WEIGHT=0
+  local key value
+  {
+    while IFS='=' read -r key value; do
+      case "$key" in
+        pid) ENTRY_PID="$value" ;;
+        weight) [[ ! "$value" =~ ^[0-9]+$ ]] || ENTRY_WEIGHT="$value" ;;
+      esac
+    done < "$1"
+  } 2> /dev/null || return 1
+  [[ -n "$ENTRY_PID" ]]
 }
 
 drop_dead_entries() {
   local entry
   for entry in "$HOLDERS_DIR"/* "$QUEUE_DIR"/*; do
     [[ -f "$entry" ]] || continue
-    alive "$(field "$entry" pid)" || rm -f "$entry"
+    load_entry "$entry" || continue
+    alive "$ENTRY_PID" || rm -f "$entry"
   done
 }
 
@@ -162,9 +183,35 @@ used_weight() {
   local total=0 entry
   for entry in "$HOLDERS_DIR"/*; do
     [[ -f "$entry" ]] || continue
-    total=$((total + $(field "$entry" weight)))
+    load_entry "$entry" || continue
+    total=$((total + ENTRY_WEIGHT))
   done
   echo "$total"
+}
+
+ROOM_FITS=0
+ROOM_FULL=1
+ROOM_HAS_DEAD_ENTRY=2
+
+room_for_ticket() {
+  local used=0 ahead=0 entry found=false
+  for entry in "$HOLDERS_DIR"/*; do
+    [[ -f "$entry" ]] || continue
+    load_entry "$entry" || continue
+    alive "$ENTRY_PID" || return "$ROOM_HAS_DEAD_ENTRY"
+    used=$((used + ENTRY_WEIGHT))
+  done
+  for entry in "$QUEUE_DIR"/*; do
+    [[ -f "$entry" ]] || continue
+    load_entry "$entry" || continue
+    alive "$ENTRY_PID" || return "$ROOM_HAS_DEAD_ENTRY"
+    ahead=$((ahead + ENTRY_WEIGHT))
+    [[ "${entry##*/}" != "$TICKET" ]] || { found=true; break; }
+  done
+  [[ "$found" == true ]] || return "$ROOM_FULL"
+  ((used + ahead <= CAPACITY)) || return "$ROOM_FULL"
+  { ((used == 0 && ahead == WEIGHT)) || ! load_too_high; } || return "$ROOM_FULL"
+  return "$ROOM_FITS"
 }
 
 next_ticket() {
@@ -173,15 +220,6 @@ next_ticket() {
   value=$((value + 1))
   echo "$value" > "$counter"
   printf '%012d' "$value"
-}
-
-first_in_queue() {
-  local entry
-  for entry in "$QUEUE_DIR"/*; do
-    [[ -f "$entry" ]] || continue
-    basename "$entry"
-    return
-  done
 }
 
 write_entry() {
@@ -206,13 +244,12 @@ leave() {
 }
 
 try_acquire() {
-  local used
+  local room="$ROOM_FITS"
+  room_for_ticket || room=$?
+  ((room != ROOM_FULL)) || return 1
   take_lock
   drop_dead_entries
-  used="$(used_weight)"
-  if [[ "$(first_in_queue)" == "$TICKET" ]] &&
-    { ((used == 0)) || ((used + WEIGHT <= $(capacity))); } &&
-    { ((used == 0)) || ! load_too_high; }; then
+  if room_for_ticket; then
     mv "$QUEUE_DIR/$TICKET" "$HOLDERS_DIR/$TICKET"
     HOLDING=true
   fi
@@ -234,7 +271,7 @@ wait_for_room() {
 
   until try_acquire; do
     if (($(date +%s) - notified_at >= WAITING_NOTICE_SECONDS)); then
-      echo -e "${YELLOW}[ci-slot]${NC} $NAME waits for $WEIGHT of $(capacity) (in use: $(used_weight), load: $(load_1min)), see ci-slot status" >&2
+      echo -e "${YELLOW}[ci-slot]${NC} $NAME waits for $WEIGHT of $CAPACITY (in use: $(used_weight), load: $(load_1min)), see ci-slot status" >&2
       notified_at="$(date +%s)"
     fi
     sleep "$POLL_SECONDS"
@@ -268,9 +305,8 @@ run_command() {
     exec "$@"
   fi
 
-  local limit
-  limit="$(capacity)"
-  ((WEIGHT <= limit)) || WEIGHT="$limit"
+  CAPACITY="$(capacity)"
+  ((WEIGHT <= CAPACITY)) || WEIGHT="$CAPACITY"
 
   trap leave EXIT
   trap 'exit 130' INT
