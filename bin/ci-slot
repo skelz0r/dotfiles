@@ -74,7 +74,7 @@ counted too.
 Environment:
   CI_SLOT_CAPACITY     Total weight (default: 7/8 of the cores)
   CI_SLOT_MAX_LOAD     1 minute load above which nothing starts
-                       (default: twice the cores, 0 disables)
+                       (default: the cores, 0 disables)
   CI_SLOT_STATE_DIR    State (default: ~/.local/state/ci-slot)
   CI_SLOT_OBSERVED_MIN_SECONDS
                        Shortest run learned (default: 5)
@@ -105,7 +105,7 @@ capacity() {
 }
 
 max_load() {
-  echo "${CI_SLOT_MAX_LOAD:-$(($(cpu_count) * 2))}"
+  echo "${CI_SLOT_MAX_LOAD:-$(cpu_count)}"
 }
 
 load_1min() {
