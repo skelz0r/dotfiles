@@ -25,6 +25,9 @@ OBSERVED_MIN_SAMPLES=3
 OBSERVED_MIN_SECONDS="${CI_SLOT_OBSERVED_MIN_SECONDS:-5}"
 OBSERVED_MARGIN_PERCENT=125
 OBSERVED_MIN_CORES_MILLI=100
+DEFAULT_TIMEOUT=30m
+TIMEOUT_EXIT_STATUS=124
+KILL_GRACE_SECONDS="${CI_SLOT_KILL_GRACE_SECONDS:-10}"
 
 usage() {
   cat << EOF
@@ -52,10 +55,21 @@ Options of run:
   --declared            Always admit with the declared weight, never the
                         observed one: for a step that only holds the room
                         while its work runs elsewhere
+  -t, --timeout DURATION
+                        Kill COMMAND once it ran this long, its wait for
+                        room left out: N seconds, or Ns, Nm, Nh; 0 for
+                        none (default: CI_SLOT_TIMEOUT, else 30m). Give
+                        a fast step a tight one (lint, unit tests: 2m)
   -h, --help            Show this help message
 
 A run started from within another run (CI_SLOT_HELD set) does not wait:
-the outer run already holds the room.
+the outer run already holds the room and its timeout, so only an
+explicit --timeout applies.
+
+A command past its timeout gets TERM, so its own traps can clean up
+(simulators, servers), then KILL after CI_SLOT_KILL_GRACE_SECONDS
+(default: 10), with every process it started. ci-slot then exits 124
+and names the step; the room is given back.
 
 A step that already ran successfully 3 times is admitted with the cores
 it really used (CPU time of the command and its descendants over wall
@@ -78,8 +92,12 @@ Environment:
   CI_SLOT_STATE_DIR    State (default: ~/.local/state/ci-slot)
   CI_SLOT_OBSERVED_MIN_SECONDS
                        Shortest run learned (default: 5)
+  CI_SLOT_TIMEOUT      Default timeout of run (default: 30m, 0 for none)
+  CI_SLOT_KILL_GRACE_SECONDS
+                       Wait between TERM and KILL (default: 10)
 
-Exit codes: the status of COMMAND, 2 on a usage error.
+Exit codes: the status of COMMAND, 124 when it timed out, 2 on a usage
+error.
 EOF
 }
 
@@ -256,11 +274,107 @@ write_entry() {
     echo "name=$NAME"
     echo "since=$(date +%s)"
     echo "cwd=$PWD"
+    echo "timeout=$TIMEOUT_SECONDS"
   } > "$1"
 }
 
 TICKET=""
 HOLDING=false
+WATCHDOG=""
+TIMED_OUT_MARKER=""
+
+duration_seconds() {
+  [[ "$1" =~ ^([0-9]+)([smh]?)$ ]] || return 1
+  local value=$((10#${BASH_REMATCH[1]}))
+  case "${BASH_REMATCH[2]}" in
+    m) value=$((value * 60)) ;;
+    h) value=$((value * 3600)) ;;
+  esac
+  echo "$value"
+}
+
+descendants_of() {
+  ps -A -o pid= -o ppid= | awk -v root="$1" -v skip="$2" '
+    { parent[$1] = $2; pids[++count] = $1 }
+    END {
+      wanted[root] = 1
+      do {
+        added = 0
+        for (i = 1; i <= count; i++) {
+          pid = pids[i]
+          if (pid in wanted || pid == skip) continue
+          if (parent[pid] in wanted) { wanted[pid] = 1; added = 1 }
+        }
+      } while (added)
+      for (pid in wanted) if (pid != root) print pid
+    }'
+}
+
+kill_command_tree() {
+  local owner="$1" skip="$2" pids pid waited=0
+  pids="$(descendants_of "$owner" "$skip")"
+  [[ -n "$pids" ]] || return 0
+  kill -TERM $pids 2> /dev/null || true
+  while ((waited < KILL_GRACE_SECONDS * 10)); do
+    for pid in $pids; do
+      ! alive "$pid" || break
+      pid=""
+    done
+    [[ -n "$pid" ]] || return 0
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  pids="$pids $(descendants_of "$owner" "$skip")"
+  kill -KILL $pids 2> /dev/null || true
+}
+
+start_watchdog() {
+  local seconds="$1" owner="$$"
+  TIMED_OUT_MARKER="$STATE_DIR/timed-out.$$"
+  rm -f "$TIMED_OUT_MARKER"
+  (
+    trap - EXIT INT TERM
+    deadline=$(($(date +%s) + seconds))
+    while (($(date +%s) < deadline)); do
+      alive "$owner" || exit 0
+      sleep 1
+    done
+    touch "$TIMED_OUT_MARKER"
+    kill_command_tree "$owner" "$BASHPID"
+  ) < /dev/null > /dev/null 2>&1 &
+  WATCHDOG=$!
+}
+
+stop_watchdog() {
+  [[ -n "$WATCHDOG" ]] || return 0
+  kill "$WATCHDOG" 2> /dev/null || true
+  wait "$WATCHDOG" 2> /dev/null || true
+  WATCHDOG=""
+}
+
+command_timed_out() {
+  [[ -n "$TIMED_OUT_MARKER" && -e "$TIMED_OUT_MARKER" ]] || return 1
+  rm -f "$TIMED_OUT_MARKER"
+}
+
+run_supervised() {
+  local status=0
+  ((TIMEOUT_SECONDS == 0)) || start_watchdog "$TIMEOUT_SECONDS"
+  "$@" || status=$?
+  [[ -z "$TIMED_OUT_MARKER" || ! -e "$TIMED_OUT_MARKER" ]] || wait "$WATCHDOG" 2> /dev/null || true
+  stop_watchdog
+  if command_timed_out; then
+    echo -e "${RED}[ci-slot]${NC} $NAME timed out after ${TIMEOUT_SECONDS}s, killed (raise it with --timeout or CI_SLOT_TIMEOUT)" >&2
+    status="$TIMEOUT_EXIT_STATUS"
+  fi
+  return "$status"
+}
+
+finish() {
+  stop_watchdog
+  [[ -z "$TIMED_OUT_MARKER" ]] || rm -f "$TIMED_OUT_MARKER"
+  leave
+}
 
 now_millis() {
   if [[ -n "${EPOCHREALTIME:-}" ]]; then
@@ -399,12 +513,15 @@ run_command() {
   NAME=""
   WAIT_FILE=""
   LEARN=true
+  TIMEOUT="${CI_SLOT_TIMEOUT:-$DEFAULT_TIMEOUT}"
+  local explicit_timeout=false
   while [[ $# -gt 0 ]]; do
     case "$1" in
       -w | --weight) [[ $# -ge 2 ]] || die_usage "$1 needs a value"; WEIGHT="$2"; shift 2 ;;
       -n | --name) [[ $# -ge 2 ]] || die_usage "$1 needs a value"; NAME="$2"; shift 2 ;;
       --wait-file) [[ $# -ge 2 ]] || die_usage "$1 needs a value"; WAIT_FILE="$2"; shift 2 ;;
       --declared) LEARN=false; shift ;;
+      -t | --timeout) [[ $# -ge 2 ]] || die_usage "$1 needs a value"; TIMEOUT="$2"; explicit_timeout=true; shift 2 ;;
       -h | --help) usage; exit 0 ;;
       --) shift; break ;;
       *) die_usage "Unknown option: $1" ;;
@@ -414,9 +531,17 @@ run_command() {
   [[ "$WEIGHT" =~ ^[1-9][0-9]*$ ]] || die_usage "--weight must be a positive integer"
   [[ -n "$NAME" ]] || NAME="$*"
   NAME="$(printf '%s' "$NAME" | tr '\n' ' ')"
+  TIMEOUT_SECONDS="$(duration_seconds "$TIMEOUT")" || die_usage "--timeout must be N, Ns, Nm or Nh: $TIMEOUT"
 
   if [[ -n "${CI_SLOT_HELD:-}" ]]; then
-    exec "$@"
+    [[ "$explicit_timeout" == true && "$TIMEOUT_SECONDS" != 0 ]] || exec "$@"
+    mkdir -p "$STATE_DIR"
+    trap finish EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    local status=0
+    run_supervised "$@" || status=$?
+    exit "$status"
   fi
 
   CAPACITY="$(capacity)"
@@ -427,7 +552,7 @@ run_command() {
     WEIGHT="$(observed_weight)"
   fi
 
-  trap leave EXIT
+  trap finish EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
   wait_for_room
@@ -436,7 +561,7 @@ run_command() {
   read_children_cpu_millis
   cpu_before="$CHILDREN_CPU_MILLIS"
   started_millis="$(now_millis)"
-  CI_SLOT_HELD=1 CI_SLOT_WEIGHT="$DECLARED_WEIGHT" "$@" || status=$?
+  CI_SLOT_HELD=1 CI_SLOT_WEIGHT="$DECLARED_WEIGHT" run_supervised "$@" || status=$?
   read_children_cpu_millis
   [[ "$status" != 0 || "$LEARN" != true ]] || record_observation "$(($(now_millis) - started_millis))" "$((CHILDREN_CPU_MILLIS - cpu_before))"
   exit "$status"

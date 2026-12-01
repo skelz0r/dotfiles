@@ -247,3 +247,56 @@ hold_light() {
   hold b 6
   stays_absent "$WORK/b.started"
 }
+
+@test "a step past its timeout is killed with what it started, exits 124 naming it and gives its room back" {
+  export CI_SLOT_KILL_GRACE_SECONDS=1
+  hold a 2
+  wait_for "$WORK/a.started"
+  "$SLOT" run -w 8 -n hung-unit-tests -t 3 -- bash -c "sleep 60 & echo \$! > $WORK/grandchild; wait" 2> "$WORK/hung.err" &
+  local hung=$!
+  wait_for "$WORK/grandchild"
+  hold b 8
+  stays_absent "$WORK/b.started"
+  local status=0
+  wait "$hung" || status=$?
+  [ "$status" -eq 124 ]
+  grep -q "hung-unit-tests timed out after 3s" "$WORK/hung.err"
+  ! kill -0 "$(cat "$WORK/grandchild")" 2> /dev/null
+  wait_for "$WORK/b.started"
+}
+
+@test "the wait for room does not count in the timeout" {
+  hold a 10
+  wait_for "$WORK/a.started"
+  "$SLOT" run -w 10 -t 2 -- bash -c "sleep 1; touch $WORK/b.done" 2> /dev/null &
+  local waiting=$!
+  sleep 3
+  touch "$WORK/release-a"
+  wait "$waiting"
+  [ -e "$WORK/b.done" ]
+}
+
+@test "a fast step with a tight timeout passes, its input and output intact" {
+  run bash -c "echo through | '$SLOT' run -w 1 -n lint --timeout 2m -- cat"
+  [ "$status" -eq 0 ]
+  [ "$output" = "through" ]
+}
+
+@test "every step gets the default timeout, overridden by CI_SLOT_TIMEOUT" {
+  export CI_SLOT_KILL_GRACE_SECONDS=1
+  export CI_SLOT_TIMEOUT=1
+  run "$SLOT" run -w 1 -n no-flag -- sleep 30
+  [ "$status" -eq 124 ]
+}
+
+@test "a run nested in another one keeps an explicit timeout" {
+  export CI_SLOT_KILL_GRACE_SECONDS=1
+  run "$SLOT" run -w 10 -t 0 -- "$SLOT" run -w 10 -n inner -t 1 -- sleep 30
+  [ "$status" -eq 124 ]
+  [[ "$output" == *"inner timed out"* ]]
+}
+
+@test "a timeout that is not a duration is a usage error" {
+  run "$SLOT" run -t soon -- true
+  [ "$status" -eq 2 ]
+}
