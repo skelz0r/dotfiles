@@ -150,9 +150,13 @@ cannot see.
 - Weight: the cores the step keeps busy (rspec workers, about 3 per
   simulator, 1 for a lint). `ci-slot status` shows what runs and what
   waits
-- A project's `local-ci` keeps the wait out of its timeout with
-  `--wait-file`; a project with a heavy local CI not yet on `ci-slot`
-  is a gap to raise
+- A new or changed timeout in a project's `local-ci` leaves the wait
+  out with `ci-slot run --timeout`, and reads it with `--wait-file`
+  only to record it; a working hand-rolled one stays until its step
+  is touched; a project with a heavy local CI not yet on `ci-slot` is
+  a gap to raise
+- Each project keeps its own `local-ci`, never a shared library: load
+  the `local-ci` skill before adding or changing one
 - Every step has a timeout: `ci-slot run` kills it after 30 min by
   default (exit 124, the slot wait left out). A step known to be fast
   (lint, unit tests) declares a tight one, `--timeout 2m`: an iOS unit
