@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"
+export PATH
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m'
+
+ANSWER_TIMEOUT_SECONDS="${HERDR_REMOTE_RECONNECT_ANSWER_TIMEOUT:-15}"
+RESTART_TIMEOUT_SECONDS="${HERDR_REMOTE_RECONNECT_RESTART_TIMEOUT:-90}"
+NAVETTE_PROMPT="Changement de compte Claude : Remote Control a été relancé. Si cette session a des items navette pas encore terminés, mets-les à jour (navette post --key ...) pour qu'ils reflètent l'état réel et le nouveau lien de session ; sinon ne fais rien. Réponse en une ligne."
+
+DRY_RUN=0
+NOTIFY_NAVETTE=0
+ONLY_PANES=""
+RESULTS=""
+
+usage() {
+  cat << EOF
+Usage: $(basename "$0") [OPTIONS]
+
+Restart Remote Control in every Claude session of herdr, after the
+claude.ai account changed on this machine. For each idle or done pane
+but this one: send /remote-control, press Escape on the menu of a
+session already connected, /restart then retry once on HTTP 403.
+Panes holding an unsent draft, working or blocked are skipped and
+listed. A final pass checks no reconnected pane reads disconnected.
+
+Options:
+  --pane ID          Only this pane (repeatable)
+  --notify-navette   Then ask each reconnected session to update its
+                     navette items
+  --dry-run          List what would be done, send nothing
+  -h, --help         Show this help message
+
+Exit codes: 0 every pane handled, 1 a pane failed, 2 usage error.
+EOF
+}
+
+paint() {
+  local color="$1"
+  shift
+  if [[ -t 1 ]]; then
+    echo -e "${color}$*${NC}"
+  else
+    echo "$*"
+  fi
+}
+
+record() {
+  RESULTS="${RESULTS}$1	$2	$3"$'\n'
+}
+
+claude_panes() {
+  herdr agent list | jq -r --arg self "${HERDR_PANE_ID:-}" '
+    .result.agents[]
+    | select(.agent == "claude" and .pane_id != $self)
+    | [.pane_id, .agent_status, (.terminal_title_stripped // "" | gsub("\t"; " "))]
+    | @tsv'
+}
+
+claude_version() {
+  herdr pane process-info --pane "$1" 2> /dev/null \
+    | jq -r '[.result.process_info.foreground_processes[] | select(.argv0 == "claude") | .name][0] // ""'
+}
+
+has_draft() {
+  herdr agent read "$1" --source visible | perl -CS -Mutf8 -ne '
+    push @lines, $_;
+    END {
+      my @rules = grep { $lines[$_] =~ /^─{10}/ } 0..$#lines;
+      exit 1 if @rules < 2;
+      for my $line (@lines[$rules[-2] + 1 .. $rules[-1] - 1]) {
+        exit 0 if $line =~ /^❯[\s\x{a0}]*\S/;
+      }
+      exit 1;
+    }'
+}
+
+remote_control_state() {
+  herdr agent read "$1" --source recent --lines 60 | perl -CS -Mutf8 -ne '
+    $after = "" if /^❯ \/remote-control\s*$/;
+    $after .= $_;
+    END {
+      my $state = "";
+      for my $line (split /\n/, $after) {
+        $state = "disconnected" if $line =~ /Remote Control disconnected/;
+        $state = "active" if $line =~ /remote-control is active/;
+        $state = "menu" if $line =~ /This session is available|Disconnect this session/;
+        $state = "rejected" if $line =~ /HTTP 403|rejected the request/;
+      }
+      print $state;
+    }'
+}
+
+send_remote_control() {
+  local pane="$1" state="" waited=0
+  herdr agent prompt "$pane" "/remote-control" > /dev/null
+  while (( waited < ANSWER_TIMEOUT_SECONDS )); do
+    sleep 1
+    waited=$((waited + 1))
+    state="$(remote_control_state "$pane")"
+    [[ -z "$state" || "$state" == "disconnected" ]] || break
+  done
+  printf '%s' "$state"
+}
+
+restart_claude() {
+  local pane="$1" before after waited=0
+  before="$(claude_version "$pane")"
+  herdr agent prompt "$pane" "/restart" > /dev/null
+  while (( waited < RESTART_TIMEOUT_SECONDS )); do
+    sleep 1
+    waited=$((waited + 1))
+    after="$(claude_version "$pane")"
+    [[ -z "$after" || "$after" == "$before" ]] || break
+  done
+  [[ -n "$after" && "$after" != "$before" ]] || return 1
+  herdr agent wait "$pane" --until idle --until "done" --timeout 30000 > /dev/null 2>&1 || true
+  printf '%s -> %s' "$before" "$after"
+}
+
+reconnect() {
+  local pane="$1" title="$2" state versions
+  state="$(send_remote_control "$pane")"
+  if [[ "$state" == "rejected" ]]; then
+    if ! versions="$(restart_claude "$pane")"; then
+      record failed "$pane" "$title (403, /restart did not change the version)"
+      return
+    fi
+    state="$(send_remote_control "$pane")"
+    [[ "$state" != "active" ]] || { record restarted "$pane" "$title ($versions)"; return; }
+  fi
+  case "$state" in
+    active) record connected "$pane" "$title" ;;
+    menu)
+      herdr agent send-keys "$pane" Escape > /dev/null
+      record already "$pane" "$title"
+      ;;
+    "") record failed "$pane" "$title (no answer to /remote-control)" ;;
+    *) record failed "$pane" "$title ($state)" ;;
+  esac
+}
+
+handle_pane() {
+  local pane="$1" status="$2" title="$3"
+  case "$status" in
+    working) record skipped-working "$pane" "$title"; return ;;
+    blocked) record skipped-blocked "$pane" "$title"; return ;;
+  esac
+  if has_draft "$pane"; then
+    record skipped-draft "$pane" "$title"
+    return
+  fi
+  if (( DRY_RUN )); then
+    record would-reconnect "$pane" "$title (claude $(claude_version "$pane"))"
+    return
+  fi
+  reconnect "$pane" "$title"
+}
+
+verify_reconnected() {
+  local kind pane title
+  while IFS=$'\t' read -r kind pane title; do
+    case "$kind" in connected|restarted|already) ;; *) continue ;; esac
+    [[ "$(remote_control_state "$pane")" != "disconnected" ]] && continue
+    if [[ "$(send_remote_control "$pane")" == "active" ]]; then
+      RESULTS="$(printf '%s' "$RESULTS" | awk -F'\t' -v p="$pane" 'BEGIN{OFS="\t"} $2 == p {$1 = "connected"} {print}')"$'\n'
+    else
+      RESULTS="$(printf '%s' "$RESULTS" | awk -F'\t' -v p="$pane" 'BEGIN{OFS="\t"} $2 == p {$1 = "failed"; $3 = $3 " (disconnected on final check)"} {print}')"$'\n'
+    fi
+  done <<< "$RESULTS"
+}
+
+notify_navette() {
+  local kind pane title
+  while IFS=$'\t' read -r kind pane title; do
+    case "$kind" in connected|restarted|already) ;; *) continue ;; esac
+    herdr agent prompt "$pane" "$NAVETTE_PROMPT" > /dev/null || paint "$RED" "navette prompt failed: $pane"
+  done <<< "$RESULTS"
+}
+
+summary() {
+  local kind color count
+  for kind in connected restarted already would-reconnect skipped-draft skipped-working skipped-blocked failed; do
+    count="$(printf '%s' "$RESULTS" | awk -F'\t' -v k="$kind" '$1 == k' | wc -l | tr -d ' ')"
+    (( count > 0 )) || continue
+    case "$kind" in
+      connected|restarted|already) color="$GREEN" ;;
+      failed) color="$RED" ;;
+      would-reconnect) color="$BLUE" ;;
+      *) color="$YELLOW" ;;
+    esac
+    paint "$color" "$kind ($count)"
+    printf '%s' "$RESULTS" | awk -F'\t' -v k="$kind" '$1 == k {print "  " $2 "  " $3}'
+  done
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --pane) [[ $# -ge 2 ]] || { paint "$RED" "--pane needs an id"; exit 2; }; ONLY_PANES="$ONLY_PANES $2 "; shift 2 ;;
+    --notify-navette) NOTIFY_NAVETTE=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) paint "$RED" "unknown option: $1"; usage >&2; exit 2 ;;
+  esac
+done
+
+command -v herdr > /dev/null || { paint "$RED" "herdr not found"; exit 1; }
+command -v jq > /dev/null || { paint "$RED" "jq not found"; exit 1; }
+
+panes="$(claude_panes)"
+while IFS=$'\t' read -r pane status title; do
+  [[ -n "$pane" ]] || continue
+  [[ -z "$ONLY_PANES" || "$ONLY_PANES" == *" $pane "* ]] || continue
+  handle_pane "$pane" "$status" "$title"
+done <<< "$panes"
+
+if (( ! DRY_RUN )); then
+  verify_reconnected
+  (( ! NOTIFY_NAVETTE )) || notify_navette
+fi
+
+summary
+printf '%s' "$RESULTS" | awk -F'\t' '$1 == "failed" {exit 1}'

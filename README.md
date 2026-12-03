@@ -92,6 +92,7 @@ Local overrides (not synced):
 | `dotfiles-diff` | Compare local vs repo dotfiles |
 | `dotfiles-test` | Lint, smoke and behaviour tests of the repository |
 | `herdr-dispatch enqueue --cwd <path>` | Queue a prompt (stdin) to a herdr workspace's `-main`, one at a time per agent |
+| `herdr-remote-reconnect [--dry-run]` | Restart Remote Control in every herdr Claude session after a claude.ai account change |
 | `config/herdr/install-daemon` | Install the herdr server LaunchDaemon (sudo, restarts herdr) |
 | `with-ci-keychain <cmd...>` | Run an iOS signing command with the CI keychain first, works from herdr |
 | `kill_port <port>` | Kill process on port |
