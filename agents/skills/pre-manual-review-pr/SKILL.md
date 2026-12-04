@@ -154,12 +154,28 @@ triage. Leave the session open: the user may click an option or write
 here.
 
 - « Approuver » is the user's word to approve on GitHub:
-  `gh pr review <PR> --approve`, then archive the item
-  (`--status done`). Nothing else is posted.
+  `gh pr review <PR> --approve`, then archive the item and end the
+  session (below). Nothing else is posted.
 - « Lancer la review complète » is the user's word to run
-  `manual-review-pr` on the pull request in this session.
-- « Pas pour moi, archive » archives the item (`--status done`); say in
-  the final message that the review request is still open on GitHub.
+  `manual-review-pr` on the pull request in this session, which stays
+  open.
+- « Pas pour moi, archive » archives the item and ends the session
+  (below); its description says the review request is still open on
+  GitHub.
+
+Ending the session: the tab exists only for this triage, and the
+inbox offers « Terminer la session » on any item but a `done` one, so
+once archived nothing else would close it. Archive with
+`navette post --key <key> --status done --session-ended --description …`
+as the last navette command, then close the tab as the very last
+action: `herdr tab close "$HERDR_TAB_ID"` when `HERDR_ENV=1`, else
+`tmux kill-window -t "$TMUX_PANE"` when `$TMUX` is set. Only a tab
+review-dispatch opened (named `review-<repo>-<number>`) is closed: when
+the user ran the skill by hand in a tab of their own, archive without
+`--session-ended` and close nothing. No worktree:
+the session never wrote in the clone, so there is nothing to `/cleanup`.
+When `gh pr review --approve` fails, keep the item `waiting` with the
+error in its description and the session open.
 
 Whatever closes the item (an option, the PR merged without the user),
 the new `--description` starts with what happened (« Approuvée le … »,
