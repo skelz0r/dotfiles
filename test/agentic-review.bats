@@ -137,6 +137,20 @@ review_branch() {
   assert_contains "$(status_calls)" "description=Codex xhigh x1, Codex medium x1"
 }
 
+@test "the fresh runs of a thorough first pass count as one pass, for the status and the gate" {
+  agentic_review start --reviewer Codex --effort xhigh --scope "whole branch" > /dev/null
+  agentic_review runs 3 > /dev/null
+  agentic_review finding --run 1 --kind bug --title "five is wrong" --fixed "spelled out" > /dev/null
+  agentic_review finding --run 3 --kind bug --title "six is wrong" --fixed "spelled out" > /dev/null
+  agentic_review publish > /dev/null
+
+  assert_contains "$(status_calls)" "description=Codex xhigh x1: 2 fixed"
+  assert_contains "$(cat "$STUB_DIR/comment.md")" "| Codex, xhigh, 3 runs |"
+  assert_contains "$(cat "$STUB_DIR/comment.md")" "| Codex 1, run 3 | six is wrong |"
+  run agentic_review gate
+  assert_not_contains "$output" "raised after the first pass"
+}
+
 @test "a UX review recorded after the fixes leaves the code pass due" {
   review_branch
   sed -i.bak 's/^6$/six/' a.txt && rm a.txt.bak

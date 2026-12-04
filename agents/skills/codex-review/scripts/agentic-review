@@ -67,6 +67,11 @@ otherwise. The gaps per category (alignment, impact, verification,
 rollback cost, error detection) are recorded with `risk`. The merge
 risk does not change the status.
 
+A pass in thorough mode made several fresh runs of the same reviewer
+before one triage: `runs` records how many, `finding --run` which run
+raised each finding. It stays one pass: the gate and the cap on passes
+count it once.
+
 A pass started with --advisory (a UX review) is listed with its scope
 but reviews no code: it never covers the head, never counts as the
 first pass of the gate, and findings go to the last code pass unless
@@ -81,6 +86,8 @@ examples:
   agentic-review finding --id f2 --left "only stale keys: <script output>" --verdict wrong --proof ran
   agentic-review finding --id f5 --left "at most 1 extra login/hour, a few calls a day" --verdict disproportionate
   agentic-review known
+  agentic-review runs 2
+  agentic-review finding --run 2 --kind bug --title "..." --open
   agentic-review finding --id f3 --fixed "..." --proof ran --at bin/x:12
   agentic-review finding --id f4 --mitigated "..." --at bin/x:12 --question "..." --scenario "..." \
       --residual "..." --cost "..." --alternative "..."
@@ -429,9 +436,28 @@ def command_finding(args):
                    "kind": args.kind, "severity": args.severity or "", "title": args.title,
                    "status": "open", "fix": "", "reason": "", "commit": None}
         state["findings"].append(finding)
+    if args.run is not None:
+        review = pass_by_id(state, finding["pass"])
+        if args.run > review.get("runs", 1):
+            raise Failure(f"pass {review['id']} made {review.get('runs', 1)} run(s): "
+                          f"record them first with `agentic-review runs {args.run}`")
+        finding["run"] = args.run
     apply_triage(finding, args)
     bump(state)
     print(finding["id"])
+
+
+def command_runs(args):
+    state = load_state(args)
+    review = pass_by_id(state, args.pass_id)
+    if review.get("advisory"):
+        raise Failure(f"pass {review['id']} is advisory: it makes no Codex run")
+    highest = max((f.get("run", 1) for f in state["findings"] if f["pass"] == review["id"]), default=1)
+    if args.count < highest:
+        raise Failure(f"a finding of pass {review['id']} comes from run {highest}")
+    review["runs"] = args.count
+    bump(state)
+    print(f"{review['id']}: {args.count} run(s)")
 
 
 def command_decision(args):
@@ -573,7 +599,13 @@ def kind_cell(finding):
 
 
 def pass_name(review):
-    return f"{review['reviewer']}, {review['effort']}" if review["effort"] else review["reviewer"]
+    runs = f"{review['runs']} runs" if review.get("runs", 1) > 1 else ""
+    return ", ".join(part for part in (review["reviewer"], review["effort"], runs) if part)
+
+
+def pass_cell(finding, passes):
+    label = passes[finding["pass"]]["label"]
+    return f"{label}, run {finding['run']}" if finding.get("run", 1) > 1 else label
 
 
 def pass_counts(state, review):
@@ -688,7 +720,7 @@ def render(state, result, base, repo=None):
         lines += ["", "<details>", f"<summary>{summary}</summary>", "",
                   "| # | Kind | Pass | Finding | Fix |", "|---|---|---|---|---|"]
         for finding in fixed:
-            lines.append(f"| {finding['id']} | {kind_cell(finding)} | {cell(passes[finding['pass']]['label'])} "
+            lines.append(f"| {finding['id']} | {kind_cell(finding)} | {cell(pass_cell(finding, passes))} "
                          f"| {cell(finding['title'])} | {fix_cell(finding, base)} |")
         lines += ["", "</details>"]
 
@@ -1041,6 +1073,12 @@ def command_reviewer(args):
     return 0
 
 
+def positive(text):
+    if not text.isdigit() or int(text) < 1:
+        raise argparse.ArgumentTypeError(f"a positive number, got {text}")
+    return int(text)
+
+
 def parser():
     root = argparse.ArgumentParser(prog="agentic-review", description=DESCRIPTION, epilog=EPILOG,
                                    formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1089,6 +1127,11 @@ def parser():
     finding.add_argument("--cost", help="what the fix costs")
     finding.add_argument("--alternative", help="the other way, with its trade-off")
     finding.add_argument("--commit", help="commit holding the fix, followed through autosquash by subject")
+    finding.add_argument("--run", type=positive, help="in thorough mode, the run of the pass that raised it")
+
+    runs = add("runs", "record how many fresh runs a pass made in thorough mode, before one triage", command_runs)
+    runs.add_argument("count", type=positive)
+    runs.add_argument("--pass", dest="pass_id", help="pass id (default: the last one)")
 
     decision = add("decision", "record a design decision, print its id", command_decision)
     decision.add_argument("--pass", dest="pass_id", help="pass id (default: the last one)")
