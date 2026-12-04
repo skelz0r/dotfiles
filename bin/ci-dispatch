@@ -111,7 +111,7 @@ rerun_line() {
   done
   record "rerun|$repository|$sha"
   record_keys rerun-check "$keys"
-  say "$GREEN" "re-ran $repository@${sha:0:7}: failed jobs of run(s) $runs"
+  $DRY_RUN || say "$GREEN" "re-ran $repository@${sha:0:7}: failed jobs of run(s) $runs"
 }
 
 fix_prompt() {
