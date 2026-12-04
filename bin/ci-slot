@@ -89,7 +89,9 @@ Environment:
   CI_SLOT_CAPACITY     Total weight (default: 7/8 of the cores)
   CI_SLOT_MAX_LOAD     1 minute load above which nothing starts
                        (default: the cores, 0 disables)
-  CI_SLOT_STATE_DIR    State (default: ~/.local/state/ci-slot)
+  CI_SLOT_STATE_DIR    State (default: ~/.local/state/ci-slot); each run
+                       appends its queue wait, run time and exit status
+                       to history.jsonl there, read by workflow-metrics
   CI_SLOT_OBSERVED_MIN_SECONDS
                        Shortest run learned (default: 5)
   CI_SLOT_TIMEOUT      Default timeout of run (default: 30m, 0 for none)
@@ -461,6 +463,21 @@ record_observation() {
   release_lock
 }
 
+json_string() {
+  local value="$1"
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  printf '"%s"' "$value"
+}
+
+record_history() {
+  local status="$1"
+  mkdir -p "$STATE_DIR"
+  printf '{"name":%s,"cwd":%s,"weight":%s,"queued_at":%s,"started_at":%s,"ended_at":%s,"status":%s}\n' \
+    "$(json_string "$NAME")" "$(json_string "$PWD")" "$WEIGHT" "$QUEUED_AT" "$ACQUIRED_AT" "$(date +%s)" "$status" \
+    >> "$STATE_DIR/history.jsonl" || true
+}
+
 leave() {
   [[ -n "$TICKET" ]] || return 0
   take_lock
@@ -504,7 +521,9 @@ wait_for_room() {
   done
 
   [[ -z "$WAIT_FILE" ]] || echo "$started $(date +%s)" > "$WAIT_FILE"
-  local waited=$(($(date +%s) - started))
+  QUEUED_AT="$started"
+  ACQUIRED_AT="$(date +%s)"
+  local waited=$((ACQUIRED_AT - started))
   ((waited == 0)) || echo -e "${BLUE}[ci-slot]${NC} $NAME started after waiting ${waited}s" >&2
 }
 
@@ -562,6 +581,7 @@ run_command() {
   cpu_before="$CHILDREN_CPU_MILLIS"
   started_millis="$(now_millis)"
   CI_SLOT_HELD=1 CI_SLOT_WEIGHT="$DECLARED_WEIGHT" run_supervised "$@" || status=$?
+  record_history "$status"
   read_children_cpu_millis
   [[ "$status" != 0 || "$LEARN" != true ]] || record_observation "$(($(now_millis) - started_millis))" "$((CHILDREN_CPU_MILLIS - cpu_before))"
   exit "$status"
