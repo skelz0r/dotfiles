@@ -32,7 +32,9 @@ real, a risk to watch at deploy. No artefact: post no comment
 
 ## 1. Scope
 
-Commit and push first: the proof is about the pushed head.
+Commit and push first: the proof is about the pushed head. Watch the
+CI of that push in the background meanwhile; a red goes through the
+`ci-fix` skill before the proof is posted.
 
 ```bash
 S=~/.claude/skills/pr-proof/scripts/pr-proof.sh

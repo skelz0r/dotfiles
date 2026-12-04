@@ -57,7 +57,9 @@ With a local CI script, its exit code and failure report (e.g.
 them instead of waiting for GitHub checks, and rerun the script where a
 remote rerun is suggested below.
 
-Green: report and stop. Red: open the failed job log
+Never end a turn on a red left untreated (global rule; the `ci-fix`
+skill drives a red the same way when there is no rebase). Green:
+report and stop. Red: open the failed job log
 (`gh run view <run> --log-failed`, or `--job <id> --log` when
 `--log-failed` is truncated) and classify before touching anything.
 

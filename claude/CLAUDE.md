@@ -78,6 +78,11 @@ cannot see.
   as a side effect
 - When code is unclear/illogical, read its commit messages to understand
     context (title first, then description if needed)
+- After every push (branch or default branch, direct or not), watch
+  its CI in the background (`gh run watch <id> --exit-status`). Red:
+  read `gh run view <id> --log-failed`, then fix it or say why not, with
+  the `ci-fix` skill; never end a turn on an untreated red. The dotfiles
+  CI once stayed red for ~15 pushes because nobody watched it
 
 ## Pull Requests
 
