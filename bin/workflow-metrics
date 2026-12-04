@@ -1,0 +1,1368 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require 'json'
+require 'time'
+require 'digest'
+require 'fileutils'
+require 'optparse'
+require 'open3'
+require 'set'
+require 'cgi'
+
+Encoding.default_external = Encoding::UTF_8
+
+unless Enumerable.method_defined?(:filter_map)
+  module Enumerable
+    def filter_map(&block)
+      map(&block).select { |value| value }
+    end
+  end
+end
+
+module WorkflowMetrics
+  HOME = Dir.home
+  PROJECTS_DIR = ENV.fetch('WORKFLOW_METRICS_CLAUDE_DIR', File.join(HOME, '.claude', 'projects'))
+  CODEX_DIR = ENV.fetch('WORKFLOW_METRICS_CODEX_DIR', File.join(HOME, '.codex', 'sessions'))
+  STATE_DIR = ENV.fetch('WORKFLOW_METRICS_STATE_DIR', File.join(HOME, '.local', 'state', 'workflow-metrics'))
+  CI_SLOT_HISTORY = ENV.fetch('WORKFLOW_METRICS_CI_SLOT_HISTORY',
+                              File.join(HOME, '.local', 'state', 'ci-slot', 'history.jsonl'))
+  DOTFILES_DIR = ENV.fetch('DOTFILES_DIR', File.join(HOME, 'dotfiles'))
+  CACHE_DIR = File.join(STATE_DIR, 'cache')
+  HISTORY_FILE = File.join(STATE_DIR, 'topics.jsonl')
+  REJECTED_FILE = File.join(STATE_DIR, 'rejected.jsonl')
+  REJECTION_SECONDS = 90 * 86_400
+  CACHE_VERSION = 6
+
+  SKILL_STEPS = {
+    'ui-variants' => 'design', 'decision-mockups' => 'design', 'grilling' => 'design',
+    'local-ci' => 'implementation', 'e2e-tests' => 'implementation', 'ios-e2e-tests' => 'implementation',
+    'tidy-commits' => 'push',
+    'codex-review' => 'codex-review', 'ux-review' => 'codex-review',
+    'pr-proof' => 'pr-proof', 'screencast' => 'pr-proof', 'pr-review-guide' => 'pr-proof', 'ux-guide' => 'pr-proof',
+    'rebase' => 'rebase', 'cleanup' => 'cleanup'
+  }.freeze
+  NEUTRAL_SKILLS = %w[
+    navette-inbox navette-evidence navette-ask navette-mail upload-assets static-page gh-image humanizer
+    find-skills dev-ios ios-device-install agent-browser agent-browser:agent-browser frontend-design:frontend-design
+    dsfr-skill:dsfr-skill better-stimulus:better-stimulus dataviz md-to-pdf outis start iterate-skill
+  ].freeze
+  VERIFY_SKILL = /\Averify-|\Averify\z/
+  STEP_ORDER = %w[setup design implementation push codex-review pr-proof rebase].freeze
+  TIME_CATEGORIES = %w[model tool ci codex sleep agent human background].freeze
+
+  CI_COMMAND = %r{ci-slot run|local-ci|bin/qa\b|dotfiles-test|\brspec\b|\bbats\b|xcodebuild|gh pr checks|gh run watch|
+                  npm (?:run )?test|playwright test|rails test|bin/rails test}x
+  CODEX_COMMAND = /codex-review\.sh|codex exec/
+  SLEEP_COMMAND = /(?:\A|[;&|(]\s*)sleep \d|\buntil\b.*\bsleep\b|\bwhile\b.*\bsleep\b/m
+  COMMAND_START = '(?:\\A|[\\n;&|(]\\s*|\\bthen\\s+|\\bdo\\s+)(?:(?:env(?:\\s+-u\\s+\\S+)*|[A-Z_]+=\\S*)\\s+)*'
+  PUSH_COMMAND = /#{COMMAND_START}(?:git push\b|gh pr create\b|\S*local-ci-push\b)/
+  DIRECT_PUSH = /#{COMMAND_START}git push\b[^\n;&|]*[\s:](?:master|main)(?=\s|\z|[;&|])/
+  NAVETTE_POST = /#{COMMAND_START}navette post\b/
+  NAVETTE_ASK = /#{COMMAND_START}navette ask\b/
+  WAITING = /--status[ =]["']?waiting/
+  PR_LINK = %r{/pull/\d+|["']pr\||--link\s+["']?\$\{?PR}
+  LAUNCH = /dclaude\s+--brief-file/
+  LAUNCHED_NAME = [
+    %r{(?:setup_worktree|worktree-setup|setup-worktree)\S*\s+["']?([A-Za-z0-9._-]+)},
+    %r{worktrees/([A-Za-z0-9._-]+)},
+    %r{'/([A-Za-z0-9._-]+)\$'}
+  ].freeze
+  WORKTREE_ROOT = %r{\A(.*/worktrees/[^/]+)}
+  SETUP_MAX_SECONDS = 6 * 3600
+  RECONCILIATION_TOLERANCE = 0.15
+  DOCTOR_SHARE = 0.05
+
+  module_function
+
+  def weighted(usage)
+    cache = usage['cache_creation'] || {}
+    long = cache['ephemeral_1h_input_tokens'].to_i
+    short = usage['cache_creation_input_tokens'].to_i - long
+    usage['input_tokens'].to_i + (usage['cache_read_input_tokens'].to_i * 0.1) + (short * 1.25) +
+      (long * 2.0) + (usage['output_tokens'].to_i * 5.0)
+  end
+
+  def tokens(usage)
+    {
+      'in' => usage['input_tokens'].to_i, 'out' => usage['output_tokens'].to_i,
+      'cache_read' => usage['cache_read_input_tokens'].to_i, 'cache_write' => usage['cache_creation_input_tokens'].to_i
+    }
+  end
+
+  def parse_lines(path)
+    File.foreach(path).filter_map do |line|
+      JSON.parse(line)
+    rescue JSON::ParserError
+      nil
+    end
+  end
+
+  def epoch(value)
+    value && Time.parse(value).to_f
+  rescue ArgumentError
+    nil
+  end
+
+  def cached(kind, path, signature)
+    file = File.join(CACHE_DIR, kind, "#{Digest::SHA1.hexdigest(path)}.json")
+    stored = read_cache(file)
+    return stored['data'] if stored && stored['signature'] == signature && stored['version'] == CACHE_VERSION
+
+    data = yield
+    FileUtils.mkdir_p(File.dirname(file))
+    temporary = "#{file}.#{Process.pid}"
+    File.write(temporary, JSON.generate('signature' => signature, 'version' => CACHE_VERSION, 'data' => data))
+    File.rename(temporary, file)
+    data
+  end
+
+  def read_cache(file)
+    File.exist?(file) ? JSON.parse(File.read(file)) : nil
+  rescue JSON::ParserError
+    nil
+  end
+
+  def file_signature(paths)
+    paths.map { |path| "#{File.size(path)}:#{File.mtime(path).to_i}" }.join(',')
+  end
+
+  def classify_tool(block)
+    input = block['input'] || {}
+    case block['name']
+    when 'Skill'
+      skill = input['skill'].to_s
+      { 'cat' => 'tool', 'skill' => skill }
+    when 'Agent', 'Task'
+      input['run_in_background'] ? { 'cat' => 'tool', 'bg' => 'agent' } : { 'cat' => 'agent' }
+    when 'Bash'
+      classify_command(input['command'].to_s, input['run_in_background'])
+    else
+      { 'cat' => 'tool' }
+    end
+  end
+
+  def classify_command(command, background)
+    info = { 'cat' => command_category(command) }
+    if background
+      info['bg'] = info['cat']
+      info['cat'] = 'tool'
+    end
+    info['marker'] = command_marker(command)
+    launch = command.match?(LAUNCH) && LAUNCHED_NAME.map { |pattern| command[pattern, 1] }.compact.first
+    info['launch'] = launch if launch
+    info.compact
+  end
+
+  def command_category(command)
+    return 'codex' if command.match?(CODEX_COMMAND)
+    return 'ci' if command.match?(CI_COMMAND)
+    return 'sleep' if command.match?(SLEEP_COMMAND)
+
+    'tool'
+  end
+
+  def command_marker(command)
+    if command.match?(NAVETTE_POST) && command.match?(WAITING)
+      command.match?(PR_LINK) ? 'ready' : 'waiting'
+    elsif command.match?(NAVETTE_ASK)
+      'ask'
+    elsif command.match?(DIRECT_PUSH)
+      'pushed'
+    elsif command.match?(PUSH_COMMAND)
+      'push'
+    end
+  end
+
+  def human_origin(entry)
+    content = entry.dig('message', 'content')
+    text = content.is_a?(String) ? content : Array(content).filter_map { |part| part['text'] if part['type'] == 'text' }.join
+    text.include?('[navette]') ? 'navette' : 'human'
+  end
+
+  def request_rows(entries)
+    requests = {}
+    entries.each do |entry|
+      next unless entry['type'] == 'assistant' && entry['requestId']
+
+      request = requests[entry['requestId']] ||= { 't' => epoch(entry['timestamp']) }
+      request['model'] = entry.dig('message', 'model')
+      request['usage'] = entry.dig('message', 'usage') || {}
+    end
+    requests.map do |id, request|
+      usage = request['usage']
+      advisors = Array(usage['iterations']).select { |it| it['type'] == 'advisor_message' }.map do |it|
+        { 'model' => it['model'], 'w' => weighted(it), 'tok' => tokens(it) }
+      end
+      { 'kind' => 'req', 'id' => id, 't' => request['t'], 'model' => request['model'], 'w' => weighted(usage),
+        'tok' => tokens(usage), 'advisors' => advisors }
+    end
+  end
+
+  def session_events(entries)
+    events = []
+    entries.each do |entry|
+      t = epoch(entry['timestamp'])
+      next unless t
+
+      case entry['type']
+      when 'assistant'
+        Array(entry.dig('message', 'content')).each do |block|
+          next unless block['type'] == 'tool_use'
+
+          events << classify_tool(block).merge('kind' => 'tool', 'id' => block['id'], 't' => t)
+        end
+        events << { 'kind' => 'end_turn', 't' => t } if entry.dig('message', 'stop_reason') == 'end_turn'
+      when 'user'
+        user_events(entry, t, events)
+      when 'system'
+        events << { 'kind' => 'compact', 't' => t } if entry['subtype'] == 'compact_boundary'
+      end
+    end
+    events
+  end
+
+  def user_events(entry, t, events)
+    content = entry.dig('message', 'content')
+    Array(content).each do |part|
+      next unless part.is_a?(Hash) && part['type'] == 'tool_result'
+
+      events << { 'kind' => 'result', 'id' => part['tool_use_id'], 't' => t, 'error' => part['is_error'] ? true : nil }.compact
+    end
+    return if entry['isMeta'] || entry['isCompactSummary']
+
+    origin = entry.dig('origin', 'kind')
+    if origin == 'task-notification'
+      events << { 'kind' => 'notify', 't' => t }
+    elsif origin == 'human' || content.is_a?(String)
+      events << { 'kind' => 'human', 'via' => human_origin(entry), 't' => t }
+    end
+  end
+
+  def subagent_rows(base)
+    Dir[File.join(base, 'subagents', 'agent-*.meta.json')].map do |meta_path|
+      meta = JSON.parse(File.read(meta_path))
+      transcript = meta_path.sub(/\.meta\.json\z/, '.jsonl')
+      rows = File.exist?(transcript) ? request_rows(parse_lines(transcript)) : []
+      { 'parent' => meta['toolUseId'], 'requests' => rows.map { |row| row.slice('model', 'w', 'tok', 'advisors') } }
+    end
+  end
+
+  def cost_state(entries)
+    state = entries.reverse.find { |entry| entry['type'] == 'cost-state' }
+    return nil unless state
+
+    state['modelUsage'].to_h.transform_values do |usage|
+      { 'cost' => usage['costUSD'].to_f, 'out' => usage['outputTokens'].to_i }
+    end
+  end
+
+  def parse_session(path)
+    base = path.sub(/\.jsonl\z/, '')
+    paths = [path] + Dir[File.join(base, 'subagents', '*')]
+    cached('claude', path, file_signature(paths)) do
+      entries = parse_lines(path)
+      cwd = entries.find { |entry| entry['cwd'] }&.dig('cwd')
+      events = session_events(entries)
+      launches = events.filter_map { |event| { 't' => event['t'], 'name' => event['launch'] } if event['launch'] }
+      if cwd&.match?(WORKTREE_ROOT)
+        { 'path' => path, 'cwd' => cwd, 'events' => events + request_rows(entries), 'launches' => launches,
+          'subagents' => subagent_rows(base), 'cost_state' => cost_state(entries) }
+      else
+        { 'path' => path, 'cwd' => cwd, 'launches' => launches }
+      end
+    end
+  end
+
+  def parse_codex(path)
+    cached('codex', path, file_signature([path])) do
+      meta = nil
+      model = nil
+      last = nil
+      total = nil
+      File.foreach(path) do |line|
+        next unless line.include?('session_meta') || line.include?('turn_context') || line.include?('token_count')
+
+        entry = JSON.parse(line)
+        payload = entry['payload'] || {}
+        meta ||= payload.merge('t' => epoch(entry['timestamp'])) if entry['type'] == 'session_meta'
+        model ||= payload['model'] if entry['type'] == 'turn_context'
+        next unless payload['type'] == 'token_count' && payload.dig('info', 'total_token_usage')
+
+        total = payload.dig('info', 'total_token_usage')
+        last = epoch(entry['timestamp'])
+      rescue JSON::ParserError
+        next
+      end
+      next nil unless meta && total
+
+      { 'cwd' => meta['cwd'], 't' => meta['t'], 'end' => last, 'model' => model,
+        'in' => total['input_tokens'].to_i, 'cached' => total['cached_input_tokens'].to_i,
+        'out' => total['output_tokens'].to_i + total['reasoning_output_tokens'].to_i }
+    end
+  end
+
+  def log_progress(message)
+    log = ENV.fetch('AGS_PRECHECK_LOG', nil)
+    File.open(log, 'a') { |file| file.puts(message) } if log
+  end
+
+  def session_files
+    Dir[File.join(PROJECTS_DIR, '*', '*.jsonl')]
+  end
+
+  def codex_runs
+    Dir[File.join(CODEX_DIR, '**', 'rollout-*.jsonl')].filter_map { |path| parse_codex(path) }
+  end
+
+  def load_sessions(progress: false)
+    files = session_files
+    files.each_with_index.map do |path, index|
+      warn "  #{index + 1}/#{files.size} transcripts" if progress && (index % 50).zero?
+      log_progress("#{index + 1}/#{files.size} transcripts") if (index % 100).zero?
+      parse_session(path)
+    end
+  end
+
+  def global_rates(sessions)
+    totals = Hash.new { |hash, key| hash[key] = [0.0, 0.0] }
+    sessions.each do |session|
+      next unless session['cost_state'] && session['events'] && !resumed?(session)
+
+      session_weights(session).each do |model, weight|
+        cost = session.dig('cost_state', model, 'cost')
+        next unless cost && weight.positive?
+
+        totals[model][0] += cost
+        totals[model][1] += weight
+      end
+    end
+    totals.transform_values { |cost, weight| cost / weight }
+  end
+
+  def each_request(session)
+    session['events'].each { |event| yield event, nil if event['kind'] == 'req' }
+    session['subagents'].each { |sub| sub['requests'].each { |request| yield request, sub['parent'] } }
+  end
+
+  def session_weights(session)
+    weights = Hash.new(0.0)
+    each_request(session) do |request, _parent|
+      weights[request['model']] += request['w'] if request['model']
+      request['advisors'].each { |advisor| weights[advisor['model']] += advisor['w'] }
+    end
+    weights
+  end
+
+  def session_outputs(session)
+    outputs = Hash.new(0)
+    each_request(session) do |request, _parent|
+      outputs[request['model']] += request.dig('tok', 'out') if request['model']
+      request['advisors'].each { |advisor| outputs[advisor['model']] += advisor.dig('tok', 'out') }
+    end
+    outputs
+  end
+
+  def session_rates(session, fallback)
+    weights = session_weights(session)
+    trusted = !resumed?(session)
+    weights.to_h do |model, weight|
+      cost = session.dig('cost_state', model, 'cost')
+      [model, trusted && cost && weight.positive? ? cost / weight : fallback.fetch(model, 0.0)]
+    end
+  end
+
+  def output_gaps(session)
+    return [] unless session['cost_state']
+
+    outputs = session_outputs(session)
+    total = session['cost_state'].values.sum { |usage| usage['cost'] }
+    session['cost_state'].filter_map do |model, usage|
+      next if usage['out'] < 1000 || usage['cost'] < total * RECONCILIATION_TOLERANCE
+
+      (outputs[model] - usage['out']).to_f / usage['out']
+    end
+  end
+
+  def resumed?(session)
+    output_gaps(session).any? { |gap| gap > RECONCILIATION_TOLERANCE }
+  end
+
+  def reconciliation_gap(session)
+    missing = output_gaps(session).map { |gap| -gap }.max
+    missing&.positive? ? missing : nil
+  end
+
+  class Topic
+    attr_reader :root, :sessions
+
+    def initialize(root, sessions, launches, codex, rates)
+      @root = root
+      @sessions = sessions.sort_by { |session| first_time(session) || 0 }
+      @launches = launches
+      @codex = codex
+      @rates = rates
+    end
+
+    def name
+
+      File.basename(root)
+
+    end
+    def project
+      File.basename(File.dirname(File.dirname(root)))
+    end
+    def key
+      "worktree:#{project}:#{name}"
+    end
+
+    def first_time(session)
+      session['events'].map { |event| event['t'] }.compact.min
+    end
+
+    def timeline
+      @timeline ||= sessions.flat_map do |session|
+        session['events'].reject { |event| event['kind'] == 'req' }.map { |event| event.merge('session' => session['path']) }
+      end.sort_by { |event| event['t'] }
+    end
+
+    def started_at
+
+      timeline.first&.fetch('t')
+
+    end
+
+    def launch_time
+      start = started_at or return nil
+      @launches.select { |launch| launch['name'] == name && launch['t'] <= start && start - launch['t'] < SETUP_MAX_SECONDS }
+               .map { |launch| launch['t'] }.max
+    end
+
+    def end_event
+      return @end_event if defined?(@end_event)
+
+      @end_event = timeline.find { |event| %w[ready pushed].include?(event['marker']) } || handoff
+    end
+
+    def handoff
+      pushed = false
+      timeline.each_cons(2) do |event, following|
+        pushed ||= event['marker'] == 'push'
+        next unless pushed && event['kind'] == 'end_turn' && following['kind'] == 'human'
+
+        return event.merge('marker' => 'handed')
+      end
+      nil
+    end
+
+    def ended_at
+      end_event&.fetch('t')
+    end
+
+    def end_reason
+      end_event ? end_event['marker'] : 'open'
+    end
+
+    def phase_index
+      @phase_index ||= begin
+        phase = 'implementation'
+        timeline.map do |event|
+          phase = next_phase(phase, event) if event['kind'] == 'tool'
+          phase = 'implementation' if event['kind'] == 'human' && phase == 'design'
+          [event['t'], phase]
+        end
+      end
+    end
+
+    def next_phase(phase, event)
+      if event['skill']
+        skill = event['skill']
+        return phase if NEUTRAL_SKILLS.include?(skill)
+
+        return 'pr-proof' if skill.match?(VERIFY_SKILL)
+
+        return SKILL_STEPS.fetch(skill, "other:#{skill}")
+      end
+      return 'push' if event['marker'] == 'push' && %w[design implementation].include?(phase)
+
+      phase
+    end
+
+    def phase_at(time, tool_id = nil)
+      return 'iterations' if ended_at && time > ended_at
+      return tool_phases[tool_id] if tool_id && tool_phases[tool_id]
+
+      after = phase_index.bsearch_index { |t, _phase| t > time }
+      found = after ? (after.positive? ? phase_index[after - 1] : nil) : phase_index.last
+      found ? found[1] : 'implementation'
+    end
+
+    def tool_phases
+      @tool_phases ||= begin
+        phases = {}
+        phase = 'implementation'
+        timeline.each do |event|
+          phase = 'implementation' if event['kind'] == 'human' && phase == 'design'
+          next unless event['kind'] == 'tool'
+
+          phase = next_phase(phase, event)
+          phases[event['id']] = ended_at && event['t'] > ended_at ? 'iterations' : phase
+        end
+        phases
+      end
+    end
+
+    def summary
+      steps = Hash.new { |hash, step| hash[step] = empty_step }
+      attribute_time(steps)
+      attribute_cost(steps)
+      if (launched = launch_time)
+        steps['setup']['wall'] = started_at - launched
+        steps['setup']['tool'] = started_at - launched
+      end
+      iterations = steps.delete('iterations') || empty_step
+      {
+        'key' => key, 'project' => project, 'name' => name, 'worktree' => root,
+        'started_at' => launch_time || started_at, 'ended_at' => ended_at, 'end_reason' => end_reason,
+        'window' => window_seconds(steps), 'steps' => steps.sort_by { |step, _| [step_rank(step), step] }.to_h,
+        'iterations' => iterations.merge('rounds' => review_rounds),
+        'codex' => codex_summary, 'compactions' => count_after_start('compact'),
+        'questions_before_ready' => questions_before_ready,
+        'reconciliation_gap' => sessions.filter_map { |session| WorkflowMetrics.reconciliation_gap(session) }.max,
+        'ci_slot_wait' => ci_slot_wait
+      }
+    end
+
+    def step_rank(step)
+      STEP_ORDER.index(step) || STEP_ORDER.size
+    end
+
+    def empty_step
+      TIME_CATEGORIES.to_h { |category| [category, 0.0] }.merge('wall' => 0.0, 'cost' => 0.0, 'out' => 0, 'errors' => 0,
+                                                                 'advisor_cost' => 0.0, 'subagent_cost' => 0.0)
+    end
+
+    def window_seconds(steps)
+      steps.values.sum { |step| step['wall'] }
+    end
+
+    def attribute_time(steps)
+      pending = {}
+      background = []
+      idle = false
+      timeline.each_cons(2) do |event, following|
+        case event['kind']
+        when 'tool'
+          pending[event['id']] = event['cat']
+          background << event['bg'] if event['bg']
+        when 'result'
+          pending.delete(event['id'])
+          steps[phase_at(event['t'])]['errors'] += 1 if event['error']
+        when 'end_turn' then idle = pending.empty?
+        when 'human' then idle = false
+        when 'notify'
+          idle = false
+          background.shift
+        end
+        delta = following['t'] - event['t']
+        next unless delta.positive?
+
+        category = interval_category(pending, idle, event, following, background)
+        step = steps[phase_at(event['t'])]
+        step['wall'] += delta
+        step[category] += delta
+      end
+    end
+
+    def interval_category(pending, idle, event, following, background)
+      return 'human' if following['session'] != event['session']
+      return %w[ci codex agent sleep tool].find { |category| pending.value?(category) } unless pending.empty?
+      return 'model' unless idle
+      return 'human' unless following['kind'] == 'notify'
+
+      %w[codex ci agent].find { |category| background.include?(category) } || 'background'
+    end
+
+    def attribute_cost(steps)
+      sessions.each do |session|
+        rates = WorkflowMetrics.session_rates(session, @rates)
+        session['events'].each do |event|
+          next unless event['kind'] == 'req'
+
+          add_request(steps[phase_at(event['t'])], event, rates, 'cost')
+        end
+        session['subagents'].each do |sub|
+          step = steps[tool_phases[sub['parent']] || 'implementation']
+          sub['requests'].each { |request| add_request(step, request, rates, 'subagent_cost') }
+        end
+      end
+    end
+
+    def add_request(step, request, rates, bucket)
+      cost = request['w'] * rates.fetch(request['model'], 0.0)
+      step['cost'] += cost
+      step['subagent_cost'] += cost if bucket == 'subagent_cost'
+      step['out'] += request.dig('tok', 'out').to_i
+      request['advisors'].each do |advisor|
+        advisor_cost = advisor['w'] * rates.fetch(advisor['model'], 0.0)
+        step['cost'] += advisor_cost
+        step['advisor_cost'] += advisor_cost
+      end
+    end
+
+    def codex_summary
+      runs = @codex.select { |run| run['cwd'] == root || run['cwd'].to_s.start_with?("#{root}/") }
+      by_step = Hash.new { |hash, step| hash[step] = { 'runs' => 0, 'in' => 0, 'out' => 0 } }
+      runs.each do |run|
+        step = by_step[run['t'] ? phase_at(run['t']) : 'implementation']
+        step['runs'] += 1
+        step['in'] += run['in']
+        step['out'] += run['out']
+      end
+      by_step
+    end
+
+    def count_after_start(kind)
+      timeline.count { |event| event['kind'] == kind && (!ended_at || event['t'] <= ended_at) }
+    end
+
+    def questions_before_ready
+      timeline.count { |event| event['marker'] == 'ask' && (!ended_at || event['t'] <= ended_at) }
+    end
+
+    def review_rounds
+      return 0 unless ended_at
+
+      timeline.count { |event| %w[ready waiting].include?(event['marker']) && event['t'] > ended_at }
+    end
+
+    def ci_slot_wait
+      return nil unless File.exist?(CI_SLOT_HISTORY)
+
+      start = started_at
+      finish = ended_at || timeline.last['t']
+      File.foreach(CI_SLOT_HISTORY).sum do |line|
+        row = JSON.parse(line)
+        inside = row['cwd'].to_s.start_with?(root) && row['queued_at'].to_f.between?(start, finish)
+        inside ? row['started_at'].to_f - row['queued_at'].to_f : 0.0
+      rescue JSON::ParserError
+        0.0
+      end
+    end
+  end
+
+  def topics(progress: false)
+    sessions = load_sessions(progress: progress)
+    launches = sessions.flat_map { |session| session['launches'] || [] }
+    worktree_sessions = sessions.select { |session| session['events'] }
+    rates = global_rates(worktree_sessions)
+    codex = codex_runs
+    worktree_sessions.group_by { |session| session['cwd'][WORKTREE_ROOT, 1] }.filter_map do |root, group|
+      topic = Topic.new(root, group, launches, codex, rates)
+      topic if topic.started_at
+    end
+  end
+
+  def history
+    return [] unless File.exist?(HISTORY_FILE)
+
+    File.foreach(HISTORY_FILE).filter_map do |line|
+      JSON.parse(line)
+    rescue JSON::ParserError
+      nil
+    end
+  end
+
+  def write_history(rows)
+    FileUtils.mkdir_p(STATE_DIR)
+    temporary = "#{HISTORY_FILE}.#{Process.pid}"
+    File.write(temporary, rows.map { |row| JSON.generate(row) }.join("\n") + (rows.empty? ? '' : "\n"))
+    File.rename(temporary, HISTORY_FILE)
+  end
+
+  def history_id(row)
+
+    [row['worktree'], row['started_at'].to_i]
+
+  end
+
+  def snapshot(summaries)
+    stored = history.to_h { |row| [history_id(row), row] }
+    summaries.each { |summary| stored[history_id(summary)] = summary.merge('snapshot_at' => Time.now.to_f) }
+    write_history(stored.values.sort_by { |row| row['started_at'].to_f })
+  end
+
+  def all_summaries(progress: false)
+    live = topics(progress: progress).map(&:summary)
+    live_ids = live.to_set { |summary| history_id(summary) }
+    live + history.reject { |row| live_ids.include?(history_id(row)) }
+  end
+
+  def windows(since, project)
+    all = all_summaries.select { |summary| !project || summary['project'] == project }
+    now = Time.now.to_f
+    current = all.select { |summary| summary['started_at'].to_f >= now - since }
+    previous = all.select { |summary| summary['started_at'].to_f.between?(now - (2 * since), now - since) }
+    [current, previous]
+  end
+
+  def filter(summaries, since:, project:)
+    floor = since && (Time.now.to_f - since)
+    summaries.select do |summary|
+      (!floor || summary['started_at'].to_f >= floor) && (!project || summary['project'] == project)
+    end
+  end
+
+  def parse_duration(text)
+    match = text.to_s.match(/\A(\d+)([hdw])\z/) or raise OptionParser::InvalidArgument, "--since #{text}"
+    match[1].to_i * { 'h' => 3600, 'd' => 86_400, 'w' => 604_800 }.fetch(match[2])
+  end
+
+  def duration(seconds)
+    return '-' unless seconds
+
+    return "#{seconds.round}s" if seconds < 60
+
+    minutes = (seconds / 60.0).round
+    return "#{minutes}m" if minutes < 60
+    return format('%<h>dh%<m>02d', h: minutes / 60, m: minutes % 60) if minutes < 48 * 60
+
+    "#{(minutes / 1440.0).round(1)}j"
+  end
+
+  def money(value)
+
+    format('$%.2f', value.to_f)
+
+  end
+
+  def percentile(values, ratio)
+    sorted = values.compact.sort
+    return nil if sorted.empty?
+
+    sorted[((sorted.size - 1) * ratio).round]
+  end
+
+  def active(step)
+    step['wall'] - step['human']
+  end
+
+  def total_cost(summary)
+    summary['steps'].values.sum { |step| step['cost'] }
+  end
+
+  def table(rows)
+    widths = rows.transpose.map { |column| column.map { |cell| cell.to_s.size }.max }
+    rows.map { |row| row.each_with_index.map { |cell, i| i.zero? ? cell.to_s.ljust(widths[i]) : cell.to_s.rjust(widths[i]) }.join('  ') }
+  end
+
+  def show(summary)
+    lines = []
+    reason = { 'ready' => 'PR prête (« à toi »)', 'pushed' => 'poussé sur la branche principale',
+               'handed' => 'main rendue après le push, sans post navette', 'open' => 'pas encore « à toi »' }
+    lines << "#{summary['key']} : #{reason[summary['end_reason']]}"
+    lines << "fenêtre #{duration(summary['window'])}, active #{duration(summary['steps'].values.sum { |step| active(step) })}, " \
+             "#{money(total_cost(summary))} (équivalent API)"
+    rows = [%w[étape mur actif modèle outil ci codex sleep agent fond humain $ advisor sous-agents]]
+    summary['steps'].each do |name, step|
+      rows << [name, duration(step['wall']), duration(active(step)), *%w[model tool ci codex sleep agent background human].map { |c| duration(step[c]) },
+               money(step['cost']), money(step['advisor_cost']), money(step['subagent_cost'])]
+    end
+    lines.concat(table(rows))
+    iterations = summary['iterations']
+    lines << "après « à toi » : #{iterations['rounds']} tour(s), actif #{duration(active(iterations))}, #{money(iterations['cost'])}"
+    summary['codex'].each do |step, codex|
+      lines << "codex (#{step}) : #{codex['runs']} run(s), #{codex['in']} tokens en entrée, #{codex['out']} en sortie"
+    end
+    lines << "compactions : #{summary['compactions']}, questions avant « à toi » : #{summary['questions_before_ready']}"
+    lines << "attente ci-slot : #{duration(summary['ci_slot_wait'])}" if summary['ci_slot_wait']
+    gap = summary['reconciliation_gap']
+    lines << "ATTENTION : #{(gap * 100).round}% des tokens de Claude Code manquent, le format a pu changer" if gap && gap > RECONCILIATION_TOLERANCE
+    lines
+  end
+
+  def list(summaries)
+    rows = [%w[début projet sujet fin fenêtre actif $ étape-principale]]
+    summaries.sort_by { |summary| summary['started_at'].to_f }.each do |summary|
+      top = summary['steps'].max_by { |_name, step| step['cost'] }&.first
+      rows << [Time.at(summary['started_at'].to_f).strftime('%d/%m %H:%M'), summary['project'], summary['name'],
+               summary['end_reason'], duration(summary['window']),
+               duration(summary['steps'].values.sum { |step| active(step) }), money(total_cost(summary)), top]
+    end
+    table(rows)
+  end
+
+  def steps_report(summaries)
+    done = summaries.reject { |summary| summary['end_reason'] == 'open' }
+    return ['aucun sujet arrivé à « à toi » sur la période'] if done.empty?
+
+    totals = done.map { |summary| total_cost(summary) }
+    actives = done.map { |summary| summary['steps'].values.sum { |step| active(step) } }
+    lines = ["#{done.size} sujets, actif p50 #{duration(percentile(actives, 0.5))}, $ p50 #{money(percentile(totals, 0.5))}/sujet " \
+             '(équivalent API)']
+    names = done.flat_map { |summary| summary['steps'].keys }.uniq.sort_by { |name| [STEP_ORDER.index(name) || STEP_ORDER.size, name] }
+    grand = totals.sum
+    rows = [%w[étape sujets actif-p50 actif-p90 modèle outil ci codex sleep agent fond $-p50 part-$]]
+    names.each do |name|
+      present = done.filter_map { |summary| summary['steps'][name] }
+      time = TIME_CATEGORIES.to_h { |category| [category, present.sum { |step| step[category] }] }
+      busy = BUSY.sum { |category| time[category] }
+      shares = BUSY.map { |category| busy.positive? ? "#{(time[category] * 100 / busy).round}%" : '-' }
+      rows << [name, present.size, duration(percentile(present.map { |step| active(step) }, 0.5)),
+               duration(percentile(present.map { |step| active(step) }, 0.9)), *shares,
+               money(percentile(present.map { |step| step['cost'] }, 0.5)),
+               grand.positive? ? "#{(present.sum { |step| step['cost'] } * 100 / grand).round}%" : '-']
+    end
+    lines.concat(table(rows))
+    rounds = done.map { |summary| summary['iterations']['rounds'] }
+    lines << "après « à toi » : #{rounds.count(&:positive?)} sujets avec des tours de review, p50 #{percentile(rounds, 0.5)}"
+    lines
+  end
+
+  def skill_commit(skill, at)
+    return [nil, Time.parse(at).to_f, "date #{at}"] if at
+
+    out, status = Open3.capture2('git', '-C', DOTFILES_DIR, 'log', '-1', '--format=%h|%cI|%s', '--',
+                                 "agents/skills/#{skill}")
+    raise "aucun commit ne touche agents/skills/#{skill} dans #{DOTFILES_DIR}" unless status.success? && !out.strip.empty?
+
+    sha, date, subject = out.strip.split('|', 3)
+    [sha, Time.parse(date).to_f, "#{sha} « #{subject} »"]
+  end
+
+  def compare(summaries, skill, at)
+    _sha, cut, label = skill_commit(skill, at)
+    step = SKILL_STEPS[skill]
+    done = summaries.reject { |summary| summary['end_reason'] == 'open' }
+    done = done.select { |summary| summary['steps'][step] } if step
+    before, after = done.partition { |summary| summary['started_at'].to_f < cut }
+    measure = lambda do |group, key|
+      values = group.map do |summary|
+        if step
+          summary['steps'][step]&.then { |data| key == 'cost' ? data['cost'] : active(data) }
+        else
+          key == 'cost' ? total_cost(summary) : summary['steps'].values.sum { |data| active(data) }
+        end
+      end
+      percentile(values.compact, 0.5)
+    end
+    lines = ["#{skill} modifié le #{Time.at(cut).strftime('%d/%m/%Y')} (#{label}), étape mesurée : #{step || 'sujet entier'}"]
+    rows = [['', "avant (#{before.size})", "après (#{after.size})", 'écart']]
+    [['actif p50', 'time'], ['$ p50', 'cost']].each do |title, key|
+      old = measure.call(before, key)
+      new = measure.call(after, key)
+      format_value = key == 'cost' ? method(:money) : method(:duration)
+      change = old && new && old.positive? ? ((new - old) * 100 / old).round : nil
+      delta = change ? format('%+d%%', change) : '-'
+      rows << [title, old ? format_value.call(old) : '-', new ? format_value.call(new) : '-', delta]
+    end
+    lines.concat(table(rows))
+    lines << 'moins de 5 sujets d\'un côté : un indice, pas une preuve' if [before.size, after.size].min < 5
+    lines
+  end
+
+  def doctor(progress: false)
+    sessions = load_sessions(progress: progress).select { |session| session['events'] }
+    gaps = sessions.filter_map { |session| [session['path'], reconciliation_gap(session)] if session['cost_state'] }
+    bad = gaps.select { |_path, gap| gap && gap > RECONCILIATION_TOLERANCE }
+    resumed = sessions.count { |session| resumed?(session) }
+    lines = ["#{sessions.size} sessions de worktree, #{gaps.size} avec cost-state, #{resumed} reprises (coût au taux moyen), " \
+             "#{bad.size} avec plus de #{(RECONCILIATION_TOLERANCE * 100).round}% de tokens de sortie manquants"]
+    bad.last(10).each { |path, gap| lines << "  -#{(gap * 100).round}%  #{path}" }
+    [lines, bad.size <= gaps.size * DOCTOR_SHARE]
+  end
+
+  THRESHOLDS = {
+    'step-share' => 0.35, 'step-slower' => 0.3, 'ci-wait' => 0.3, 'sleep' => 0.05, 'tool-errors' => 3.0,
+    'subagents' => 0.4, 'advisor-share' => 0.2, 'compactions' => 0.2, 'questions-before-ready' => 0.25,
+    'review-rounds' => 0.4, 'codex-runs' => 2
+  }.freeze
+  MIN_TOPICS = 5
+  BUSY = %w[model tool ci codex sleep agent background].freeze
+
+  def done(summaries)
+
+    summaries.reject { |summary| summary['end_reason'] == 'open' }
+
+  end
+
+  def busy(step)
+
+    BUSY.sum { |category| step[category].to_f }
+
+  end
+
+  def share(part, whole)
+
+    whole.positive? ? part / whole : 0.0
+
+  end
+
+  def percent(value)
+
+    "#{(value * 100).round}%"
+
+  end
+
+  def examples(topics, &metric)
+    topics.map { |summary| [summary['key'], metric.call(summary)] }
+          .select { |_key, value| value.to_f.positive? }.max_by(5) { |_key, value| value.to_f }
+  end
+
+  def finding(key, title, value, threshold, topics, examples)
+    { 'key' => key, 'title' => title, 'value' => value, 'threshold' => threshold, 'topics' => topics,
+      'examples' => examples }
+  end
+
+  def step_names(topics)
+    topics.flat_map { |summary| summary['steps'].keys }.uniq - ['setup']
+  end
+
+  def findings(summaries, previous)
+    topics = done(summaries)
+    return [] if topics.size < MIN_TOPICS
+
+    grand = topics.sum { |summary| total_cost(summary) }
+    found = step_names(topics).flat_map { |name| step_findings(name, topics, done(previous), grand) }
+    found.concat(topic_findings(topics, grand))
+    found.each { |item| item.merge!(stakes(item, topics)) }
+    found.sort_by { |item| -item['score'] }
+  end
+
+  def stakes(item, topics)
+    kind, name = item['key'].split(':', 2)
+    steps = name ? topics.filter_map { |summary| summary['steps'][name] } : []
+    sum = ->(rows, field) { rows.sum { |row| row[field].to_f } }
+    minutes, usd = case kind
+                   when 'step-share' then [0, sum.call(steps, 'cost')]
+                   when 'ci-wait' then [sum.call(steps, 'ci') / 60, 0]
+                   when 'sleep' then [sum.call(steps, 'sleep') / 60, 0]
+                   when 'subagents' then [0, sum.call(steps, 'subagent_cost')]
+                   when 'step-slower' then [steps.sum { |step| busy(step) } / 60 * item['value'] / (1 + item['value']), 0]
+                   when 'advisor-share' then [0, topics.sum { |summary| sum.call(summary['steps'].values, 'advisor_cost') }]
+                   when 'questions-before-ready'
+                     asked = topics.select { |summary| summary['questions_before_ready'].to_i.positive? }
+                     [asked.sum { |summary| sum.call(summary['steps'].values, 'human') } / 60, 0]
+                   when 'review-rounds'
+                     [topics.sum { |summary| active(summary['iterations']) } / 60, topics.sum { |summary| summary['iterations']['cost'].to_f }]
+                   when 'codex-runs' then [topics.sum { |summary| sum.call(summary['steps'].values, 'codex') } / 60, 0]
+                   else [0, 0]
+                   end
+    { 'minutes' => minutes.round, 'usd' => usd.round(2), 'score' => minutes + usd }
+  end
+
+  def step_findings(name, topics, previous, grand)
+    present = topics.select { |summary| summary['steps'][name] }
+    return [] if present.size < MIN_TOPICS
+
+    steps = present.map { |summary| summary['steps'][name] }
+    cost = steps.sum { |step| step['cost'] }
+    active_time = steps.sum { |step| busy(step) }
+    per_step = ->(field) { ->(summary) { summary['steps'][name][field] } }
+    found = []
+    if name != 'implementation' && share(cost, grand) > THRESHOLDS['step-share']
+      found << finding("step-share:#{name}", "#{name} pèse #{percent(share(cost, grand))} du coût",
+                       share(cost, grand), THRESHOLDS['step-share'], present.size, examples(present, &per_step.call('cost')))
+    end
+    %w[ci sleep].each do |category|
+      ratio = share(steps.sum { |step| step[category] }, active_time)
+      key = category == 'ci' ? 'ci-wait' : 'sleep'
+      next unless ratio > THRESHOLDS[key]
+
+      found << finding("#{key}:#{name}", "#{name} : #{percent(ratio)} du temps actif en #{category == 'ci' ? 'attente CI' : 'sleep/polling'}",
+                       ratio, THRESHOLDS[key], present.size, examples(present, &per_step.call(category)))
+    end
+    errors = steps.sum { |step| step['errors'].to_i }.to_f / present.size
+    if errors > THRESHOLDS['tool-errors']
+      found << finding("tool-errors:#{name}", "#{name} : #{errors.round(1)} appels d'outil en erreur par sujet",
+                       errors, THRESHOLDS['tool-errors'], present.size, examples(present, &per_step.call('errors')))
+    end
+    subagents = share(steps.sum { |step| step['subagent_cost'] }, cost)
+    if subagents > THRESHOLDS['subagents']
+      found << finding("subagents:#{name}", "#{name} : #{percent(subagents)} du coût dans des sous-agents",
+                       subagents, THRESHOLDS['subagents'], present.size, examples(present, &per_step.call('subagent_cost')))
+    end
+    before = previous.filter_map { |summary| summary['steps'][name] }
+    if before.size >= MIN_TOPICS
+      old = percentile(before.map { |step| busy(step) }, 0.5)
+      new = percentile(steps.map { |step| busy(step) }, 0.5)
+      rise = old.positive? ? (new - old) / old : 0.0
+      if rise > THRESHOLDS['step-slower']
+        found << finding("step-slower:#{name}", "#{name} ralentit : actif p50 #{duration(old)} → #{duration(new)}",
+                         rise, THRESHOLDS['step-slower'], present.size, examples(present) { |summary| busy(summary['steps'][name]) })
+      end
+    end
+    found
+  end
+
+  def topic_findings(topics, grand)
+    found = []
+    advisor = share(topics.sum { |summary| summary['steps'].values.sum { |step| step['advisor_cost'] } }, grand)
+    if advisor > THRESHOLDS['advisor-share']
+      found << finding('advisor-share', "l'advisor pèse #{percent(advisor)} du coût", advisor, THRESHOLDS['advisor-share'],
+                       topics.size, examples(topics) { |summary| summary['steps'].values.sum { |step| step['advisor_cost'] } })
+    end
+    {
+      'compactions' => ['sujets compactés avant « à toi »', ->(summary) { summary['compactions'] }],
+      'questions-before-ready' => ['sujets avec une question avant « à toi »', ->(summary) { summary['questions_before_ready'] }],
+      'review-rounds' => ['sujets repris après « à toi »', ->(summary) { summary.dig('iterations', 'rounds') }]
+    }.each do |key, (label, metric)|
+      ratio = share(topics.count { |summary| metric.call(summary).to_i.positive? }.to_f, topics.size)
+      next unless ratio > THRESHOLDS[key]
+
+      found << finding(key, "#{percent(ratio)} des #{label}", ratio, THRESHOLDS[key], topics.size, examples(topics, &metric))
+    end
+    runs = topics.map { |summary| codex_runs_before_ready(summary) }
+    median = percentile(runs, 0.5).to_i
+    if median > THRESHOLDS['codex-runs']
+      found << finding('codex-runs', "#{median} runs Codex par sujet avant « à toi » (p50)", median, THRESHOLDS['codex-runs'],
+                       topics.size, examples(topics) { |summary| codex_runs_before_ready(summary) })
+    end
+    found
+  end
+
+  def codex_runs_before_ready(summary)
+    summary['codex'].reject { |step, _| step == 'iterations' }.values.sum { |codex| codex['runs'] }
+  end
+
+  def findings_lines(found)
+    return ['aucun constat au-dessus des seuils'] if found.empty?
+
+    found.map do |item|
+      examples = item['examples'].map { |key, value| "#{key} (#{value.is_a?(Float) ? value.round(2) : value})" }.join(', ')
+      "#{item['key']}\t#{item['title']} — #{item['minutes']} min et #{money(item['usd'])} sur la période, " \
+        "#{item['topics']} sujets — exemples : #{examples}"
+    end
+  end
+
+  def rejected_keys
+    return [] unless File.exist?(REJECTED_FILE)
+
+    floor = Time.now.to_f - REJECTION_SECONDS
+    File.foreach(REJECTED_FILE).filter_map do |line|
+      row = JSON.parse(line)
+      row['key'] if row['at'].to_f >= floor
+    rescue JSON::ParserError
+      nil
+    end
+  end
+
+  def reject(key, reason)
+    FileUtils.mkdir_p(STATE_DIR)
+    File.open(REJECTED_FILE, 'a') { |file| file.puts(JSON.generate('key' => key, 'reason' => reason, 'at' => Time.now.to_f)) }
+  end
+
+  def unseen(found, limit)
+    rejected = rejected_keys
+    candidates = found.reject { |item| rejected.include?(item['key']) }
+    return candidates.first(limit) unless ENV['AGS_STAGED_STATE_DIR'] && system('command -v ags >/dev/null 2>&1')
+
+    fresh = []
+    candidates.each do |item|
+      break if fresh.size >= limit
+
+      out, _err, status = Open3.capture3('ags', 'seen', '--ttl', '28d', stdin_data: "#{item['key']}\n")
+      fresh << item if status.success? && out.split("\n").map(&:strip).include?(item['key'])
+    end
+    fresh
+  end
+
+  def html(text)
+
+    CGI.escapeHTML(text.to_s)
+
+  end
+
+  def week_of(summary)
+
+    Time.at(summary['started_at'].to_f).strftime('%G-S%V')
+
+  end
+
+  def main_steps(topics)
+    step_names(topics).sort_by { |name| [STEP_ORDER.index(name) || STEP_ORDER.size, name] }
+                      .select { |name| topics.count { |summary| summary['steps'][name] } >= MIN_TOPICS }
+  end
+
+  def digest_steps_rows(topics, previous)
+    grand = topics.sum { |summary| total_cost(summary) }
+    main_steps(topics).map do |name|
+      steps = topics.filter_map { |summary| summary['steps'][name] }
+      before = previous.filter_map { |summary| summary['steps'][name] }
+      time = BUSY.to_h { |category| [category, steps.sum { |step| step[category] }] }
+      {
+        'step' => name, 'topics' => steps.size,
+        'active_p50' => percentile(steps.map { |step| busy(step) }, 0.5),
+        'active_p90' => percentile(steps.map { |step| busy(step) }, 0.9),
+        'active_p50_before' => before.size >= MIN_TOPICS ? percentile(before.map { |step| busy(step) }, 0.5) : nil,
+        'cost_p50' => percentile(steps.map { |step| step['cost'] }, 0.5),
+        'cost_p50_before' => before.size >= MIN_TOPICS ? percentile(before.map { |step| step['cost'] }, 0.5) : nil,
+        'cost_share' => share(steps.sum { |step| step['cost'] }, grand),
+        'errors_per_topic' => steps.sum { |step| step['errors'].to_i }.to_f / steps.size,
+        'time' => time
+      }
+    end
+  end
+
+  def delta_cell(new, old, formatter)
+    return html(new ? formatter.call(new) : '-') unless new && old&.positive?
+
+    change = ((new - old) * 100 / old).round
+    css = if change.abs < 10 then 'flat'
+          else
+            change.positive? ? 'up' : 'down'
+          end
+    "#{html(formatter.call(new))} <span class=\"#{css}\">#{change.positive? ? '+' : ''}#{change}%</span>"
+  end
+
+  def time_bar(time)
+    total = time.values.sum
+    return '' unless total.positive?
+
+    segments = time.map do |category, value|
+      next if value <= 0
+
+      "<span class=\"seg #{category}\" style=\"width:#{(value * 100 / total).round(1)}%\" title=\"#{category} #{percent(value / total)}\"></span>"
+    end
+    "<div class=\"bar\">#{segments.join}</div>"
+  end
+
+  def topics_csv(topics)
+    names = main_steps(topics)
+    header = %w[started_at project name end_reason window_s active_s cost_usd compactions questions review_rounds codex_runs] +
+             names.flat_map { |name| ["#{name}_active_s", "#{name}_cost_usd"] }
+    rows = topics.sort_by { |summary| -summary['started_at'].to_f }.map do |summary|
+      [Time.at(summary['started_at'].to_f).iso8601, summary['project'], summary['name'], summary['end_reason'],
+       summary['window'].round, summary['steps'].values.sum { |step| busy(step) }.round, total_cost(summary).round(2),
+       summary['compactions'], summary['questions_before_ready'], summary.dig('iterations', 'rounds'),
+       codex_runs_before_ready(summary)] +
+        names.flat_map { |name| summary['steps'][name] ? [busy(summary['steps'][name]).round, summary['steps'][name]['cost'].round(2)] : ['', ''] }
+    end
+    ([header] + rows).map { |row| row.map { |cell| cell.to_s.include?(',') ? "\"#{cell}\"" : cell }.join(',') }.join("\n") + "\n"
+  end
+
+  def digest(dir, summaries, previous, since)
+    topics = done(summaries)
+    found = findings(summaries, previous)
+    FileUtils.mkdir_p(dir)
+    File.write(File.join(dir, 'data.json'), JSON.pretty_generate('generated_at' => Time.now.iso8601, 'since_seconds' => since,
+                                                                  'findings' => found, 'topics' => summaries))
+    File.write(File.join(dir, 'topics.csv'), topics_csv(topics))
+    File.write(File.join(dir, 'index.html'), digest_html(topics, done(previous), summaries, found, since))
+    dir
+  end
+
+  def digest_html(topics, previous, summaries, found, since)
+    costs = topics.map { |summary| total_cost(summary) }
+    actives = topics.map { |summary| summary['steps'].values.sum { |step| busy(step) } }
+    codex = topics.sum { |summary| summary['codex'].values.sum { |run| run['in'] + run['out'] } }
+    kpis = [
+      ['Sujets arrivés à « à toi »', topics.size.to_s, "#{summaries.size - topics.size} encore ouverts"],
+      ['Temps actif p50', duration(percentile(actives, 0.5)), "p90 #{duration(percentile(actives, 0.9))}"],
+      ['Coût p50 / sujet', money(percentile(costs, 0.5)), "total #{money(costs.sum)} (équiv. API)"],
+      ['Tokens Codex', format('%.1f M', codex / 1e6), 'entrée + sortie']
+    ]
+    parts = []
+    parts << "<h1>Workflow /start → « à toi »</h1><p class=\"muted\">#{(since / 86_400).round} derniers jours, comparés aux " \
+             "#{(since / 86_400).round} précédents. Généré le #{Time.now.strftime('%d/%m/%Y %H:%M')}. " \
+             'Données brutes : <a href="data.json">data.json</a>, <a href="topics.csv">topics.csv</a>.</p>'
+    parts << "<div class=\"kpis\">#{kpis.map { |label, value, sub| "<div><span>#{html(label)}</span><strong>#{html(value)}</strong><em>#{html(sub)}</em></div>" }.join}</div>"
+    parts << '<h2>Constats</h2>'
+    parts << if found.empty?
+               '<p class="muted">Aucun constat au-dessus des seuils.</p>'
+             else
+               "<ul class=\"findings\">#{found.map { |item| "<li><code>#{html(item['key'])}</code> #{html(item['title'])} <strong>#{item['minutes']} min, #{money(item['usd'])}</strong> <span class=\"muted\">(#{item['topics']} sujets ; ex. #{html(item['examples'].map(&:first).first(3).join(', '))})</span></li>" }.join}</ul>"
+             end
+    parts << '<h2>Par étape</h2><table><tr><th>Étape</th><th>Sujets</th><th>Actif p50</th><th>Actif p90</th><th>$ p50</th><th>Part du $</th><th>Erreurs/sujet</th><th>Répartition du temps actif</th></tr>'
+    digest_steps_rows(topics, previous).each do |row|
+      parts << "<tr><td>#{html(row['step'])}</td><td>#{row['topics']}</td><td>#{delta_cell(row['active_p50'], row['active_p50_before'], method(:duration))}</td>" \
+               "<td>#{html(duration(row['active_p90']))}</td><td>#{delta_cell(row['cost_p50'], row['cost_p50_before'], method(:money))}</td>" \
+               "<td>#{percent(row['cost_share'])}</td><td>#{row['errors_per_topic'].round(1)}</td><td>#{time_bar(row['time'])}</td></tr>"
+    end
+    parts << '</table><p class="legend">' + BUSY.map { |category| "<span class=\"seg #{category}\"></span>#{category}" }.join(' ') + '</p>'
+    parts << '<h2>Par semaine</h2><table><tr><th>Semaine</th><th>Sujets</th><th>Actif p50</th><th>$ p50</th>' +
+             main_steps(topics).map { |name| "<th>#{html(name)} $ p50</th>" }.join + '</tr>'
+    (topics + previous).group_by { |summary| week_of(summary) }.sort.reverse.first(8).each do |week, group|
+      parts << "<tr><td>#{week}</td><td>#{group.size}</td><td>#{duration(percentile(group.map { |summary| summary['steps'].values.sum { |step| busy(step) } }, 0.5))}</td>" \
+               "<td>#{money(percentile(group.map { |summary| total_cost(summary) }, 0.5))}</td>" +
+               main_steps(topics).map { |name| "<td>#{money(percentile(group.filter_map { |summary| summary.dig('steps', name, 'cost') }, 0.5))}</td>" }.join + '</tr>'
+    end
+    parts << '</table><h2>Par projet</h2><table><tr><th>Projet</th><th>Sujets</th><th>Actif p50</th><th>$ p50</th><th>$ total</th></tr>'
+    topics.group_by { |summary| summary['project'] }.sort_by { |_project, group| -group.size }.each do |project, group|
+      parts << "<tr><td>#{html(project)}</td><td>#{group.size}</td><td>#{duration(percentile(group.map { |summary| summary['steps'].values.sum { |step| busy(step) } }, 0.5))}</td>" \
+               "<td>#{money(percentile(group.map { |summary| total_cost(summary) }, 0.5))}</td><td>#{money(group.sum { |summary| total_cost(summary) })}</td></tr>"
+    end
+    parts << '</table><h2>Sujets</h2><table><tr><th>Début</th><th>Projet</th><th>Sujet</th><th>Actif</th><th>$</th><th>Étape la plus chère</th><th>Compactions</th><th>Tours après</th></tr>'
+    topics.sort_by { |summary| -summary['started_at'].to_f }.each do |summary|
+      top = summary['steps'].max_by { |_name, step| step['cost'] }&.first
+      parts << "<tr><td>#{Time.at(summary['started_at'].to_f).strftime('%d/%m')}</td><td>#{html(summary['project'])}</td><td>#{html(summary['name'])}</td>" \
+               "<td>#{duration(summary['steps'].values.sum { |step| busy(step) })}</td><td>#{money(total_cost(summary))}</td><td>#{html(top)}</td>" \
+               "<td>#{summary['compactions']}</td><td>#{summary.dig('iterations', 'rounds')}</td></tr>"
+    end
+    parts << '</table>'
+    <<~HTML
+      <!DOCTYPE html>
+      <html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+      <title>Workflow /start : mesures</title>
+      <style>
+      body{font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#1d2433;background:#f7f7f5;margin:0;padding:32px;max-width:1200px}
+      h1{font-size:26px;margin:0 0 4px}h2{font-size:18px;margin:32px 0 8px}
+      .muted,.legend{color:#6b7280;font-size:13px}a{color:#2952cc}
+      .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin:20px 0}
+      .kpis div{background:#fff;border:1px solid #e5e5e0;border-radius:8px;padding:12px 16px}
+      .kpis span,.kpis em{display:block;color:#6b7280;font-size:12px;font-style:normal}.kpis strong{font-size:24px}
+      table{border-collapse:collapse;width:100%;background:#fff;border:1px solid #e5e5e0;font-variant-numeric:tabular-nums}
+      th,td{padding:6px 10px;border-bottom:1px solid #eee;text-align:right;white-space:nowrap}
+      th:first-child,td:first-child,td:nth-child(3){text-align:left}th{font-size:12px;color:#6b7280;font-weight:600}
+      .bar{display:flex;width:220px;height:10px;border-radius:3px;overflow:hidden;background:#eee}
+      .seg{display:inline-block;height:10px}.legend .seg{width:10px;margin:0 4px 0 12px;vertical-align:middle}
+      .model{background:#2952cc}.tool{background:#8aa1e0}.ci{background:#d97706}.codex{background:#7c3aed}.sleep{background:#dc2626}.agent{background:#059669}.background{background:#9ca3af}
+      .up{color:#b91c1c}.down{color:#047857}.flat{color:#6b7280}
+      .findings li{margin:4px 0}code{background:#eef;padding:1px 4px;border-radius:3px}
+      </style></head><body>
+      #{parts.join("\n")}
+      </body></html>
+    HTML
+  end
+
+  def find_topic(all, wanted)
+    expanded = File.expand_path(wanted)
+    all.select { |topic| [topic.name, topic.root, topic.key].include?(wanted) || topic.root == expanded }
+       .max_by(&:started_at)
+  end
+end
+
+USAGE = <<~TEXT
+  Usage: workflow-metrics COMMAND [OPTIONS]
+
+  Measure time and tokens of each step of the /start workflow, from the
+  worktree setup to the navette item going "waiting" with its pull
+  request (or the direct push), read back from the Claude Code and Codex
+  transcripts. Costs are API-equivalent dollars split from the total
+  Claude Code records per session; Codex counts tokens only. Nothing
+  leaves this machine.
+
+  Commands:
+    show TOPIC              One topic (worktree name, path or navette key):
+                            time per step split into model, tools, CI, Codex,
+                            sleeps, sub-agents and human wait, then cost
+    list                    One line per topic
+    steps                   Median and p90 per step over the topics that
+                            reached "waiting"
+    compare --skill NAME    Compare the step of a skill before and after its
+                            last commit in dotfiles (or --at DATE)
+    snapshot WORKTREE       Freeze the summary of a topic into the history,
+                            kept when transcripts are purged (run by /cleanup)
+    backfill                Freeze every topic found in the transcripts
+    findings                Patterns worth an improvement (step share of cost,
+                            CI wait, sleeps, tool errors, sub-agents, advisor,
+                            compactions, questions, review rounds, Codex runs),
+                            each with a stable key and example topics;
+                            --new keeps those `ags seen` has not handed yet
+    digest --out DIR        Write index.html, data.json and topics.csv: the
+                            page to publish, with the raw numbers
+    reject KEY --reason TEXT
+                            Keep a finding out of findings --new for 90 days
+                            (an improvement proposal turned down)
+    doctor                  Check the token totals still reconcile with Claude
+                            Code's own, which catches a transcript format change;
+                            fails when over 5% of the sessions miss tokens
+
+  Options:
+    --since N(h|d|w)        Topics started in that window (default: 30d)
+    --project NAME          Topics of one project
+    --skill NAME            Skill to compare
+    --at DATE               Cut date for compare instead of the last commit
+    --new                   With findings: the 3 with the most at stake whose
+                            keys were neither handed by `ags seen` in 28 days
+                            nor rejected
+    --reason TEXT           With reject: why
+    --out DIR               With digest: where to write the page
+    --json                  Print JSON
+    -h, --help              Show this help message
+
+  Environment:
+    WORKFLOW_METRICS_STATE_DIR  Cache and history (default: ~/.local/state/workflow-metrics)
+    DOTFILES_DIR                Repository read by compare (default: ~/dotfiles)
+TEXT
+
+options = { since: 30 * 86_400, project: nil, skill: nil, at: nil, json: false, new: false, out: nil, reason: nil }
+parser = OptionParser.new do |opts|
+  opts.on('--since VALUE') { |value| options[:since] = WorkflowMetrics.parse_duration(value) }
+  opts.on('--project NAME') { |value| options[:project] = value }
+  opts.on('--skill NAME') { |value| options[:skill] = value }
+  opts.on('--at DATE') { |value| options[:at] = value }
+  opts.on('--json') { options[:json] = true }
+  opts.on('--new') { options[:new] = true }
+  opts.on('--reason TEXT') { |value| options[:reason] = value }
+  opts.on('--out DIR') { |value| options[:out] = value }
+  opts.on('-h', '--help') do
+    puts USAGE
+    exit 0
+  end
+end
+
+begin
+  arguments = parser.parse(ARGV)
+rescue OptionParser::ParseError => e
+  warn "workflow-metrics: #{e.message}"
+  warn USAGE
+  exit 1
+end
+
+command = arguments.shift
+emit = lambda do |data, lines|
+  puts options[:json] ? JSON.pretty_generate(data) : lines
+end
+
+case command
+when 'show'
+  wanted = arguments.first or abort 'workflow-metrics: show needs a topic'
+  topic = WorkflowMetrics.find_topic(WorkflowMetrics.topics, wanted)
+  summary = topic&.summary || WorkflowMetrics.history.select { |row| [row['name'], row['worktree'], row['key']].include?(wanted) }
+                                             .max_by { |row| row['started_at'].to_f }
+  abort "workflow-metrics: no topic #{wanted}" unless summary
+  emit.call(summary, WorkflowMetrics.show(summary))
+when 'list', 'steps', 'compare'
+  summaries = WorkflowMetrics.filter(WorkflowMetrics.all_summaries, since: options[:since], project: options[:project])
+  case command
+  when 'list' then emit.call(summaries, WorkflowMetrics.list(summaries))
+  when 'steps' then emit.call(summaries, WorkflowMetrics.steps_report(summaries))
+  else
+    abort 'workflow-metrics: compare needs --skill' unless options[:skill]
+    options[:since] = nil
+    all = WorkflowMetrics.filter(WorkflowMetrics.all_summaries, since: nil, project: options[:project])
+    emit.call(nil, WorkflowMetrics.compare(all, options[:skill], options[:at]))
+  end
+when 'findings'
+  current, previous = WorkflowMetrics.windows(options[:since], options[:project])
+  found = WorkflowMetrics.findings(current, previous)
+  found = WorkflowMetrics.unseen(found, 3) if options[:new]
+  emit.call(found, WorkflowMetrics.findings_lines(found))
+when 'reject'
+  key = arguments.first or abort 'workflow-metrics: reject needs a finding key'
+  abort 'workflow-metrics: reject needs --reason' unless options[:reason]
+  WorkflowMetrics.reject(key, options[:reason])
+  puts "#{key} écarté pour 90 jours"
+when 'digest'
+  abort 'workflow-metrics: digest needs --out DIR' unless options[:out]
+  current, previous = WorkflowMetrics.windows(options[:since], options[:project])
+  puts WorkflowMetrics.digest(options[:out], current, previous, options[:since])
+when 'snapshot'
+  wanted = arguments.first or abort 'workflow-metrics: snapshot needs a worktree'
+  topic = WorkflowMetrics.find_topic(WorkflowMetrics.topics, wanted)
+  abort "workflow-metrics: no transcript for #{wanted}" unless topic
+  WorkflowMetrics.snapshot([topic.summary])
+  puts "#{topic.key} figé dans #{WorkflowMetrics::HISTORY_FILE}"
+when 'backfill'
+  summaries = WorkflowMetrics.topics(progress: true).map(&:summary)
+  WorkflowMetrics.snapshot(summaries)
+  puts "#{summaries.size} sujets figés dans #{WorkflowMetrics::HISTORY_FILE}"
+when 'doctor'
+  lines, healthy = WorkflowMetrics.doctor(progress: true)
+  puts lines
+  exit(healthy ? 0 : 1)
+else
+  warn USAGE
+  exit 1
+end
