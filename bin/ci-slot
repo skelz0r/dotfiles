@@ -382,6 +382,8 @@ now_millis() {
   if [[ -n "${EPOCHREALTIME:-}" ]]; then
     local micros="${EPOCHREALTIME//[!0-9]/}"
     echo $((10#$micros / 1000))
+  elif command -v perl > /dev/null 2>&1; then
+    perl -MTime::HiRes=time -e 'printf "%d\n", time() * 1000'
   else
     echo $(($(date +%s) * 1000))
   fi
@@ -442,7 +444,7 @@ observed_weight() {
 
 record_observation() {
   local wall_millis="$1" cpu_millis="$2" sample average
-  ((wall_millis >= OBSERVED_MIN_SECONDS * 1000)) || return 0
+  ((wall_millis > 0 && wall_millis >= OBSERVED_MIN_SECONDS * 1000)) || return 0
   sample=$((cpu_millis * 1000 / wall_millis))
   ((sample >= OBSERVED_MIN_CORES_MILLI)) || return 0
   ! machine_saturated || return 0
