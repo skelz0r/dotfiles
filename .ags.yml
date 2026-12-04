@@ -5,6 +5,7 @@ jobs:
     schedule: "0 * * * *"
     catch_up: 1h
     precheck: bin/cve-watch
+    precheck_timeout: 2m
     prompt_file: .ags/cve-watch.md
 
   review-watch:
