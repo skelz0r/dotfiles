@@ -97,7 +97,12 @@ PR's media and of the tab.
      merge script left it on the merge commit.
    Otherwise stop and show what would be lost.
 
-5. From the primary checkout (never from inside the worktree being
+5. Freeze the measures of the topic before anything goes:
+   `workflow-metrics snapshot <worktree path>` writes its time and
+   cost per step to the history kept after the transcripts are purged.
+   A failure there never stops the cleanup: mention it in the report.
+
+   From the primary checkout (never from inside the worktree being
    removed), run the removal script with the name it expects (usually the
    worktree directory name). It typically stops the servers, removes the
    worktree, deletes the local branch and drops the worktree's databases.
