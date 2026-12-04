@@ -13,11 +13,10 @@ NC='\033[0m'
 
 ANSWER_TIMEOUT_SECONDS="${HERDR_REMOTE_RECONNECT_ANSWER_TIMEOUT:-15}"
 RESTART_TIMEOUT_SECONDS="${HERDR_REMOTE_RECONNECT_RESTART_TIMEOUT:-90}"
-NAVETTE_PROMPT="Changement de compte Claude : Remote Control a été relancé. Si cette session a des items navette pas encore terminés, mets-les à jour (navette post --key ...) pour qu'ils reflètent l'état réel et le nouveau lien de session ; sinon ne fais rien. Réponse en une ligne."
 
 DRY_RUN=0
-NOTIFY_NAVETTE=0
 ONLY_PANES=""
+MAIN_PANES=" "
 RESULTS=""
 
 usage() {
@@ -31,10 +30,14 @@ session already connected, /restart then retry once on HTTP 403.
 Panes holding an unsent draft, working or blocked are skipped and
 listed. A final pass checks no reconnected pane reads disconnected.
 
+Then each pane that got a new session link points its navette items
+to it with navette relink, without a turn of its agent; a pane whose
+menu was escaped kept its link. The -main pane of a workspace is left
+as is: herdr-dispatch sends it unrelated topics one after the other,
+so its older items belong to other conversations than the current one.
+
 Options:
   --pane ID          Only this pane (repeatable)
-  --notify-navette   Then ask each reconnected session to update its
-                     navette items
   --dry-run          List what would be done, send nothing
   -h, --help         Show this help message
 
@@ -60,7 +63,7 @@ claude_panes() {
   herdr agent list | jq -r --arg self "${HERDR_PANE_ID:-}" '
     .result.agents[]
     | select(.agent == "claude" and .pane_id != $self)
-    | [.pane_id, .agent_status, (.terminal_title_stripped // "" | gsub("\t"; " "))]
+    | [.pane_id, .agent_status, (if (.name // "" | endswith("-main")) then "main" else "pane" end), (.terminal_title_stripped // "" | gsub("\t"; " "))]
     | @tsv'
 }
 
@@ -177,11 +180,43 @@ verify_reconnected() {
   done <<< "$RESULTS"
 }
 
-notify_navette() {
-  local kind pane title
+annotate() {
+  RESULTS="$(printf '%s' "$RESULTS" | awk -F'\t' -v p="$1" -v note="$2" 'BEGIN{OFS="\t"} $2 == p {$3 = $3 " [" note "]"} {print}')"$'\n'
+}
+
+new_session_url() {
+  herdr agent read "$1" --source recent --lines 60 | perl -CS -Mutf8 -ne '
+    $after = "" if /^❯ \/remote-control\s*$/;
+    $after .= $_;
+    END {
+      (my $text = $after) =~ s/\s*\n\s*/ /g;
+      my @urls = $text =~ m{(https://claude\.ai/code/session_[A-Za-z0-9]{24})(?![A-Za-z0-9])}g;
+      print $urls[-1] if @urls;
+    }'
+}
+
+relink_navette() {
+  local kind pane title url output
+  RELINK_ERRORS="$(mktemp)"
+  trap 'rm -f "$RELINK_ERRORS"' EXIT
+  if ! command -v navette > /dev/null; then
+    paint "$YELLOW" "navette not found: items keep their former session links"
+    return
+  fi
   while IFS=$'\t' read -r kind pane title; do
-    case "$kind" in connected|restarted|already) ;; *) continue ;; esac
-    herdr agent prompt "$pane" "$NAVETTE_PROMPT" > /dev/null || paint "$RED" "navette prompt failed: $pane"
+    case "$kind" in connected|restarted) ;; *) continue ;; esac
+    if [[ "$MAIN_PANES" == *" $pane "* ]]; then
+      annotate "$pane" "navette: -main left as is"
+      continue
+    fi
+    url="$(new_session_url "$pane")"
+    if [[ -z "$url" ]]; then
+      annotate "$pane" "navette: no session link read, items not relinked"
+    elif output="$(navette relink --target "herdr:$pane" --session-url "$url" 2> "$RELINK_ERRORS")"; then
+      annotate "$pane" "navette: ${output%% *} relinked"
+    else
+      annotate "$pane" "navette relink failed: $(tr '\t\n' '  ' < "$RELINK_ERRORS")"
+    fi
   done <<< "$RESULTS"
 }
 
@@ -204,7 +239,6 @@ summary() {
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --pane) [[ $# -ge 2 ]] || { paint "$RED" "--pane needs an id"; exit 2; }; ONLY_PANES="$ONLY_PANES $2 "; shift 2 ;;
-    --notify-navette) NOTIFY_NAVETTE=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) paint "$RED" "unknown option: $1"; usage >&2; exit 2 ;;
@@ -215,15 +249,16 @@ command -v herdr > /dev/null || { paint "$RED" "herdr not found"; exit 1; }
 command -v jq > /dev/null || { paint "$RED" "jq not found"; exit 1; }
 
 panes="$(claude_panes)"
-while IFS=$'\t' read -r pane status title; do
+while IFS=$'\t' read -r pane status role title; do
   [[ -n "$pane" ]] || continue
+  [[ "$role" != main ]] || MAIN_PANES="$MAIN_PANES$pane "
   [[ -z "$ONLY_PANES" || "$ONLY_PANES" == *" $pane "* ]] || continue
   handle_pane "$pane" "$status" "$title"
 done <<< "$panes"
 
 if (( ! DRY_RUN )); then
   verify_reconnected
-  (( ! NOTIFY_NAVETTE )) || notify_navette
+  relink_navette
 fi
 
 summary
