@@ -576,14 +576,15 @@ run_command() {
   trap 'exit 143' TERM
   wait_for_room
 
-  local status=0 started_millis cpu_before
+  local status=0 started_millis ended_millis cpu_before
   read_children_cpu_millis
   cpu_before="$CHILDREN_CPU_MILLIS"
   started_millis="$(now_millis)"
   CI_SLOT_HELD=1 CI_SLOT_WEIGHT="$DECLARED_WEIGHT" run_supervised "$@" || status=$?
-  record_history "$status"
+  ended_millis="$(now_millis)"
   read_children_cpu_millis
-  [[ "$status" != 0 || "$LEARN" != true ]] || record_observation "$(($(now_millis) - started_millis))" "$((CHILDREN_CPU_MILLIS - cpu_before))"
+  record_history "$status"
+  [[ "$status" != 0 || "$LEARN" != true ]] || record_observation "$((ended_millis - started_millis))" "$((CHILDREN_CPU_MILLIS - cpu_before))"
   exit "$status"
 }
 

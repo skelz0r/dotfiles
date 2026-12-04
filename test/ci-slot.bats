@@ -186,7 +186,7 @@ machine_load() {
 }
 
 busy() {
-  "$SLOT" run -w 10 -n light "$@" -- bash -c 'i=0; while ((i < 30000)); do i=$((i + 1)); done' 2> /dev/null
+  "$SLOT" run -w 10 -n light "$@" -- bash -c 'i=0; while ((i < 200000)); do i=$((i + 1)); done' 2> /dev/null
 }
 
 hold_light() {
