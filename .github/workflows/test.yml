@@ -21,7 +21,7 @@ jobs:
           ruby-version: "3.4"
       - name: Install test tooling
         run: |
-          brew install bats-core shellcheck neovim parallel
+          brew install bash bats-core shellcheck neovim parallel
           gem install --no-document rubocop rspec
       - name: Run lint, smoke and behaviour suites
         run: bin/dotfiles-test
