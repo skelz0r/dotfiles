@@ -46,6 +46,7 @@ when the screen does not exist yet. The page language is the product's.
 |---|---|
 | Compiled CSS | committed build: `app/assets/builds/*.css`, `public/assets/*.css`, `dist/` |
 | No committed build | run the project's CSS build alone, no server (`bin/rails tailwindcss:build`, `npm run build:css`, `vite build`); else `curl` the stylesheet of staging, then production; else stop and ask, never fall back to tokens |
+| CSS modules (hashed classes such as `._row_1f58r_443`) | the stylesheet of production (its URL is in the HTML shell), and a helper `c("row")` in `build.py` resolving a class of the module to its hashed name by regex on that file, failing when absent; a build in a worktree would rewrite tracked files |
 | Fonts | `@font-face` in the compiled CSS gives the URLs; files in `public/fonts`, `app/assets/fonts`, `node_modules/<font>/files` |
 | Icons | the SVGs the views render: `app/assets/svg/icons/<set>/`, `app/assets/images/icons/`, an icon gem (`bundle exec gem contents <gem>`), `node_modules/heroicons` or `lucide-static` |
 | DSFR | `@gouvfr/dsfr/dist` (in `node_modules` or vendored): `dsfr.min.css`, `fonts/` (Marianne), `icons/` referenced by the CSS, plus the project's own CSS; markup from the `dsfr-skill` |
@@ -95,6 +96,21 @@ further down, the `nav.toc` bar is still at the top (`getBoundingClientRect().to
 is 0) and highlights that variant: the template keeps the list of variants
 in a sticky bar so the user can jump between them while comparing; keep it
 when reworking the layout.
+
+Then once in dark mode, the reader's OS often is: an app stylesheet with
+`@media (prefers-color-scheme: dark)` turned the whole page light grey
+on white (« illisible »). `light_only()` in `build.py` neutralises those
+rules and fails when one is left; check the result anyway.
+`agent-browser set media dark` is not supported, use headless Chrome:
+
+```bash
+"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless=new \
+  --blink-settings=preferredColorScheme=0 --window-size=1440,1400 \
+  --screenshot="$PWD/dark.png" "http://localhost:<port>/"
+```
+
+Give `agent-browser screenshot` an absolute path too: a relative one
+lands in the daemon's directory.
 
 ### 6. Publish and answer
 

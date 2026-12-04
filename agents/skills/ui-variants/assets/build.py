@@ -73,7 +73,8 @@ VARIANTS = [
 ]
 
 PAGE_STYLE = """
-  body { margin: 0; background: #fff; }
+  :root { color-scheme: light; }
+  body { margin: 0; background: #fff; color: #111827; }
   .page { max-width: 1240px; margin: 0 auto; padding: 40px 24px 80px; }
   .page > header h1 { font-size: 28px; font-weight: 700; margin: 0 0 8px; }
   .page > header p { font-size: 15px; max-width: 760px; margin: 0 0 12px; }
@@ -145,10 +146,23 @@ def variant(v):
 </section>"""
 
 
+DARK_QUERY = re.compile(r"prefers-color-scheme:\s*dark\b(?!\) and \(max-width: 0px)")
+
+
+def light_only(css):
+    """Draws the mockups light: the page sets a white background, so the app's
+    dark rules would put light text on it whenever the reader's OS is dark."""
+    css = DARK_QUERY.sub("prefers-color-scheme: dark) and (max-width: 0px", css)
+    if DARK_QUERY.search(css):
+        sys.exit("app.css still holds an active prefers-color-scheme: dark rule")
+    return css
+
+
 def copy_assets():
     css = "\n".join((PROJECT / source).read_text() for source in CSS_SOURCES)
     for old, new in URL_REWRITES:
         css = css.replace(old, new)
+    css = light_only(css)
     (ROOT / "app.css").write_text(css)
     for source, dest, pattern in ASSET_DIRS:
         target = ROOT / dest
