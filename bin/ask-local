@@ -13,6 +13,8 @@ NC='\033[0m'
 OLLAMA_URL="http://127.0.0.1:11434"
 DEFAULT_MODEL="qwen3.8:27b"
 BYTES_PER_TOKEN=2
+ANSWER_TOKENS=16384
+CTX_STEP=8192
 
 usage() {
   cat << EOF
@@ -34,7 +36,8 @@ Arguments:
 Options:
   -m, --model NAME   Model to use (default: \$ASK_LOCAL_MODEL, else
                      $DEFAULT_MODEL)
-  -c, --ctx TOKENS   Context window (default: the model's maximum)
+  -c, --ctx TOKENS   Context window (default: the data plus room for
+                     the answer, up to the model's maximum)
   -t, --think        Let the model think before answering (slower)
   -h, --help         Show this help message
 
@@ -91,7 +94,7 @@ MODEL_ERROR="$(jq -r '.error // empty' <<< "$MODEL_INFO")"
 [[ "$(jq -r '.remote_host // empty' <<< "$MODEL_INFO")" == "" ]] || error "$MODEL runs on a remote host: the data would leave the machine"
 
 MODEL_MAX_CTX="$(jq -r '[.model_info // {} | to_entries[] | select(.key | endswith(".context_length")) | .value][0] // empty' <<< "$MODEL_INFO")"
-NUM_CTX="${NUM_CTX:-${MODEL_MAX_CTX:-32768}}"
+MODEL_MAX_CTX="${MODEL_MAX_CTX:-32768}"
 
 DATA_FILE="$(mktemp)"
 trap 'rm -f "$DATA_FILE"' EXIT
@@ -104,6 +107,10 @@ fi
 DATA_BYTES="$(wc -c < "$DATA_FILE" | tr -d ' ')"
 [[ "$DATA_BYTES" -gt 0 ]] || error "The data is empty"
 ESTIMATED_TOKENS=$((DATA_BYTES / BYTES_PER_TOKEN))
+if [[ -z "$NUM_CTX" ]]; then
+  NUM_CTX=$(( (ESTIMATED_TOKENS + ANSWER_TOKENS + CTX_STEP - 1) / CTX_STEP * CTX_STEP ))
+  [[ "$NUM_CTX" -le "$MODEL_MAX_CTX" ]] || NUM_CTX="$MODEL_MAX_CTX"
+fi
 if [[ "$ESTIMATED_TOKENS" -ge "$NUM_CTX" ]]; then
   error "About $ESTIMATED_TOKENS tokens of data for a context of $NUM_CTX: filter or aggregate it first, or raise --ctx"
 fi
