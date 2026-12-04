@@ -26,9 +26,11 @@ Usage: $(basename "$0") [OPTIONS]
 Restart Remote Control in every Claude session of herdr, after the
 claude.ai account changed on this machine. For each idle or done pane
 but this one: send /remote-control, press Escape on the menu of a
-session already connected, /restart then retry once on HTTP 403.
-Panes holding an unsent draft, working or blocked are skipped and
-listed. A final pass checks no reconnected pane reads disconnected.
+session already connected, /restart then retry once when refused
+(HTTP 403, policy of the former account) or left unanswered. An
+unsent draft is discarded first; the dimmed suggestion of Claude Code
+is not a draft. Working or blocked panes are skipped and listed. A
+final pass checks no reconnected pane reads disconnected.
 
 Then each pane that got a new session link points its navette items
 to it with navette relink, without a turn of its agent; a pane whose
@@ -73,7 +75,9 @@ claude_version() {
 }
 
 has_draft() {
-  herdr agent read "$1" --source visible | perl -CS -Mutf8 -ne '
+  herdr agent read "$1" --source visible --ansi | perl -CS -Mutf8 -ne '
+    s/\e\[2m.*?(?:\e\[(?:0|22)m|$)//g;
+    s/\e\[[0-9;]*m|\r//g;
     push @lines, $_;
     END {
       my @rules = grep { $lines[$_] =~ /^─{10}/ } 0..$#lines;
@@ -83,6 +87,16 @@ has_draft() {
       }
       exit 1;
     }'
+}
+
+discard_draft() {
+  local pane="$1" attempts=0
+  while has_draft "$pane"; do
+    (( attempts < 5 )) || return 1
+    herdr agent send-keys "$pane" ctrl+u > /dev/null
+    attempts=$((attempts + 1))
+    sleep 1
+  done
 }
 
 remote_control_state() {
@@ -95,7 +109,7 @@ remote_control_state() {
         $state = "disconnected" if $line =~ /Remote Control disconnected/;
         $state = "active" if $line =~ /remote-control is active/;
         $state = "menu" if $line =~ /This session is available|Disconnect this session/;
-        $state = "rejected" if $line =~ /HTTP 403|rejected the request/;
+        $state = "rejected" if $line =~ /HTTP 403|rejected the request|disabled by your organization.s policy/;
       }
       print $state;
     }'
@@ -131,9 +145,9 @@ restart_claude() {
 reconnect() {
   local pane="$1" title="$2" state versions
   state="$(send_remote_control "$pane")"
-  if [[ "$state" == "rejected" ]]; then
+  if [[ "$state" == "rejected" || "$state" == "disconnected" || -z "$state" ]]; then
     if ! versions="$(restart_claude "$pane")"; then
-      record failed "$pane" "$title (403, /restart did not change the version)"
+      record failed "$pane" "$title (${state:-no answer}, /restart did not change the version)"
       return
     fi
     state="$(send_remote_control "$pane")"
@@ -156,12 +170,12 @@ handle_pane() {
     working) record skipped-working "$pane" "$title"; return ;;
     blocked) record skipped-blocked "$pane" "$title"; return ;;
   esac
-  if has_draft "$pane"; then
-    record skipped-draft "$pane" "$title"
-    return
-  fi
   if (( DRY_RUN )); then
     record would-reconnect "$pane" "$title (claude $(claude_version "$pane"))"
+    return
+  fi
+  if ! discard_draft "$pane"; then
+    record failed "$pane" "$title (draft still there after ctrl+u)"
     return
   fi
   reconnect "$pane" "$title"
@@ -222,7 +236,7 @@ relink_navette() {
 
 summary() {
   local kind color count
-  for kind in connected restarted already would-reconnect skipped-draft skipped-working skipped-blocked failed; do
+  for kind in connected restarted already would-reconnect skipped-working skipped-blocked failed; do
     count="$(printf '%s' "$RESULTS" | awk -F'\t' -v k="$kind" '$1 == k' | wc -l | tr -d ' ')"
     (( count > 0 )) || continue
     case "$kind" in
