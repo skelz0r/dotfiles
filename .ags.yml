@@ -19,3 +19,10 @@ jobs:
     catch_up: never
     precheck: bin/meeting-watch
     prompt_file: .ags/meeting-watch.md
+
+  workflow-improve:
+    schedule: "0 8 * * 1"
+    catch_up: 3d
+    precheck: bin/workflow-metrics findings --new
+    precheck_timeout: 5m
+    prompt_file: .ags/workflow-improve.md
