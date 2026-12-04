@@ -77,9 +77,10 @@ PAGE_STYLE = """
   .page { max-width: 1240px; margin: 0 auto; padding: 40px 24px 80px; }
   .page > header h1 { font-size: 28px; font-weight: 700; margin: 0 0 8px; }
   .page > header p { font-size: 15px; max-width: 760px; margin: 0 0 12px; }
-  .page nav.toc { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0 8px; }
-  .page nav.toc a { font-size: 13px; padding: 4px 12px; border-radius: 999px; border: 1px solid #e5e7eb; }
-  .page section { margin-top: 56px; }
+  .page nav.toc { position: sticky; top: 0; z-index: 50; display: flex; gap: 8px; margin: 16px -24px 8px; padding: 10px 24px; overflow-x: auto; scrollbar-width: none; background: rgba(255, 255, 255, .92); backdrop-filter: blur(8px); border-bottom: 1px solid #e5e7eb; }
+  .page nav.toc a { flex: none; font-size: 13px; padding: 4px 12px; border-radius: 999px; border: 1px solid #e5e7eb; white-space: nowrap; color: inherit; text-decoration: none; }
+  .page nav.toc a.current { background: #111827; border-color: #111827; color: #fff; }
+  .page section { margin-top: 56px; scroll-margin-top: 64px; }
   .page section h2 { font-size: 20px; font-weight: 700; margin: 0 0 4px; }
   .page .pitch { font-size: 15px; margin: 0 0 8px; }
   .page .notes { display: flex; gap: 32px; font-size: 13px; margin-bottom: 14px; }
@@ -107,10 +108,23 @@ PAGE = """<!doctype html>
 <header>
   <h1>__TITLE__</h1>
   __INTRO__
-  <nav class="toc">__TOC__</nav>
 </header>
+<nav class="toc">__TOC__</nav>
 __SECTIONS__
 </main>
+<script>
+  const links = [...document.querySelectorAll("nav.toc a")];
+  const observer = new IntersectionObserver((entries) => {
+    for (const entry of entries.filter((e) => e.isIntersecting)) {
+      for (const link of links) {
+        const current = link.hash === `#${entry.target.id}`;
+        link.classList.toggle("current", current);
+        if (current) link.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+    }
+  }, { rootMargin: "-80px 0px -60% 0px" });
+  document.querySelectorAll("main > section").forEach((section) => observer.observe(section));
+</script>
 </body>
 </html>
 """

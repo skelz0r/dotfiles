@@ -90,7 +90,11 @@ restyles bare `h1`, `h2`, `p`: prefix the page's own selectors with
 port (another session may hold a fixed one and serve another page: check
 `document.title`). At both widths
 `document.documentElement.scrollWidth` equals `innerWidth`, and
-`document.fonts.check('16px "<Font>"')` is true.
+`document.fonts.check('16px "<Font>"')` is true. Scrolled into a variant
+further down, the `nav.toc` bar is still at the top (`getBoundingClientRect().top`
+is 0) and highlights that variant: the template keeps the list of variants
+in a sticky bar so the user can jump between them while comparing; keep it
+when reworking the layout.
 
 ### 6. Publish and answer
 
