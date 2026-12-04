@@ -14,6 +14,14 @@ jobs:
     prompt_file: .ags/review-watch.md
     command: review-tabs
 
+  ci-watch:
+    schedule: "*/10 * * * *"
+    catch_up: never
+    precheck: bin/ci-watch
+    precheck_timeout: 3m
+    prompt_file: .ags/ci-watch.md
+    command: ci-tabs
+
   meeting-watch:
     schedule: "*/10 * * * *"
     catch_up: never

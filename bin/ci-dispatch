@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+#
+# ci-dispatch - Act on each red CI listed by ci-watch (ags hand-off)
+#
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HERDR_DISPATCH="${CI_DISPATCH_HERDR_DISPATCH:-$SCRIPT_DIR/herdr-dispatch}"
+WORK_ROOT="${CI_DISPATCH_WORK_ROOT:-$HOME/work}"
+DOTFILES_ROOT="${CI_DISPATCH_DOTFILES_ROOT:-$HOME/dotfiles}"
+TAB_NAME_LENGTH=32
+DRY_RUN=false
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+NC='\033[0m'
+
+usage() {
+  cat << EOF
+Usage: $(basename "$0") [OPTIONS] < PROMPT
+
+Hand-off command of the ags job ci-watch. Reads the rendered prompt on
+stdin, keeps only the lines ci-watch printed (KIND, REPO, BRANCH, SHA,
+TARGET, KEYS, CHECKS, RUNS, ITEM, tab-separated) and acts on each:
+
+  rerun  gh run rerun --failed on each run of RUNS, once per sha; a
+         re-run GitHub refuses counts as done, so the red goes to fix
+  fix    queue a Claude tab with herdr-dispatch enqueue --new-tab,
+         running the ci-fix skill on the red
+  wake   navette post --status waiting on the item ITEM of the work
+         running on that branch, so the red shows in the inbox and its
+         answer goes back to that session
+
+The fix tab is named ci-<repo>-<pr number or branch>: a later red of
+the same branch goes to the same Claude while it runs. It runs in the
+clone of the repository found under $WORK_ROOT (two levels deep) or
+at $DOTFILES_ROOT, by the origin remote, preferring one with a herdr
+workspace; without a clone it runs in $WORK_ROOT, in Home.
+
+Each handled line appends to \$AGS_JOB_STATE_DIR/dispatched:
+rerun|REPO|SHA and rerun-check|KEY, fix|KEY or wake|KEY. A line that
+fails is left out, so the next run lists it again.
+
+Exit codes: 0 every line handled, 1 at least one failed, 2 usage.
+
+Options:
+  -n, --dry-run  Print what would be done, record nothing
+  -h, --help     Show this help message
+EOF
+}
+
+say() {
+  if [[ -t 1 ]]; then
+    echo -e "$1$2${NC}"
+  else
+    echo "$2"
+  fi
+}
+
+repository_of() {
+  git -C "$1" remote get-url origin 2> /dev/null \
+    | sed -E 's#^(git@[^:]+:|ssh://git@[^/]+/|https?://[^/]+/)##; s#\.git$##; s#/$##' \
+    | tr '[:upper:]' '[:lower:]' || true
+}
+
+clone_of() {
+  local wanted first="" candidate
+  wanted="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  for candidate in "$DOTFILES_ROOT"/ "$WORK_ROOT"/*/ "$WORK_ROOT"/*/*/; do
+    candidate="${candidate%/}"
+    [[ -e "$candidate/.git" ]] || continue
+    [[ "$(repository_of "$candidate")" == "$wanted" ]] || continue
+    if "$HERDR_DISPATCH" workspace-for "$candidate" > /dev/null 2>&1; then
+      printf '%s' "$candidate"
+      return
+    fi
+    [[ -n "$first" ]] || first="$candidate"
+  done
+  printf '%s' "$first"
+}
+
+tab_name() {
+  local name="${1#*/}" suffix="$2" room
+  name="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -c 'a-z0-9-' '-')"
+  suffix="$(printf '%s' "$suffix" | tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -c 'a-z0-9-' '-')"
+  room=$((TAB_NAME_LENGTH - ${#suffix} - 4))
+  [[ "$room" -gt 4 ]] || { suffix="$(printf '%s' "$suffix" | cut -c1-16)"; room=$((TAB_NAME_LENGTH - ${#suffix} - 4)); }
+  name="$(printf '%s' "$name" | cut -c1-"$room" | sed 's/-*$//')"
+  printf 'ci-%s-%s' "$name" "$suffix"
+}
+
+record() {
+  $DRY_RUN || printf '%s\n' "$@" >> "$AGS_JOB_STATE_DIR/dispatched"
+}
+
+record_keys() {
+  $DRY_RUN || printf '%s\n' "$2" | tr ';' '\n' | sed "s/^/$1|/" >> "$AGS_JOB_STATE_DIR/dispatched"
+}
+
+rerun_line() {
+  local repository="$1" sha="$2" keys="$3" runs="$4" run
+  for run in ${runs//;/ }; do
+    if $DRY_RUN; then
+      say "$YELLOW" "would run: gh run rerun $run --failed -R $repository"
+      continue
+    fi
+    gh run rerun "$run" --failed -R "$repository" > /dev/null 2>&1 \
+      || say "$YELLOW" "re-run of $run refused by GitHub, $repository@${sha:0:7} goes straight to a fix"
+  done
+  record "rerun|$repository|$sha"
+  record_keys rerun-check "$keys"
+  say "$GREEN" "re-ran $repository@${sha:0:7}: failed jobs of run(s) $runs"
+}
+
+fix_prompt() {
+  local repository="$1" branch="$2" sha="$3" target="$4" checks="$5" runs="$6" where run links=""
+  if [[ "$target" == "-" ]]; then
+    where="the default branch $branch of $repository"
+  else
+    where="the pull request $target (branch $branch)"
+  fi
+  for run in ${runs//;/ }; do
+    links="${links:+$links, }https://github.com/$repository/actions/runs/$run"
+  done
+  printf 'CI red on %s at %s, still red after one automatic re-run of the failed jobs. Failing checks: %s. Runs: %s. Load the ci-fix skill and run it on this red.' \
+    "$where" "$sha" "${checks//;/, }" "$links"
+}
+
+fix_line() {
+  local repository="$1" branch="$2" sha="$3" target="$4" keys="$5" checks="$6" runs="$7" clone suffix name
+  clone="$(clone_of "$repository")"
+  if [[ "$target" =~ /pull/([0-9]+)$ ]]; then
+    suffix="${BASH_REMATCH[1]}"
+  else
+    suffix="$branch"
+  fi
+  name="$(tab_name "$repository" "$suffix")"
+  if $DRY_RUN; then
+    say "$YELLOW" "would queue $name (${clone:-$WORK_ROOT}): $(fix_prompt "$repository" "$branch" "$sha" "$target" "$checks" "$runs")"
+    return
+  fi
+  fix_prompt "$repository" "$branch" "$sha" "$target" "$checks" "$runs" \
+    | "$HERDR_DISPATCH" enqueue --new-tab "$name" --cwd "${clone:-$WORK_ROOT}" > /dev/null || return 1
+  record_keys fix "$keys"
+  say "$GREEN" "queued $name (${clone:-$WORK_ROOT}): $repository@${sha:0:7} $checks"
+}
+
+wake_line() {
+  local repository="$1" sha="$2" target="$3" keys="$4" checks="$5" runs="$6" item="$7" description
+  description="CI rouge sur $target (${sha:0:7}), encore rouge après une relance : ${checks//;/, }. Run : https://github.com/$repository/actions/runs/${runs%%;*}. Réponds ici pour que la session corrige (skill ci-fix)."
+  if $DRY_RUN; then
+    say "$YELLOW" "would post on $item: $description"
+    return
+  fi
+  env -u CLAUDE_CODE_BRIDGE_SESSION_ID -u HERDR_PANE_ID \
+    navette post --key "$item" --status waiting --description "$description" > /dev/null || return 1
+  record_keys wake "$keys"
+  say "$GREEN" "posted on $item: $repository@${sha:0:7} $checks"
+}
+
+main() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h | --help) usage; exit 0 ;;
+      -n | --dry-run) DRY_RUN=true; shift ;;
+      *) usage >&2; exit 2 ;;
+    esac
+  done
+  [[ -n "${AGS_JOB_STATE_DIR:-}" && -d "$AGS_JOB_STATE_DIR" ]] || { echo "ci-dispatch: AGS_JOB_STATE_DIR is not a directory" >&2; exit 2; }
+
+  local kind repository branch sha target keys checks runs item extra failures=0 handled=0 status
+  while IFS=$'\t' read -r kind repository branch sha target keys checks runs item extra || [[ -n "$kind" ]]; do
+    [[ "$kind" == "rerun" || "$kind" == "fix" || "$kind" == "wake" ]] || continue
+    [[ "$repository" =~ ^[a-z0-9_.-]+/[a-z0-9_.-]+$ && "$sha" =~ ^[0-9a-f]{7,40}$ ]] || continue
+    [[ -n "$branch" && -n "$target" && -n "$keys" && -n "$checks" && -n "$item" && -z "$extra" ]] || continue
+    status=0
+    case "$kind" in
+      rerun) rerun_line "$repository" "$sha" "$keys" "$runs" || status=$? ;;
+      fix) fix_line "$repository" "$branch" "$sha" "$target" "$keys" "$checks" "$runs" || status=$? ;;
+      wake) wake_line "$repository" "$sha" "$target" "$keys" "$checks" "$runs" "$item" || status=$? ;;
+    esac
+    if [[ "$status" -eq 0 ]]; then
+      handled=$((handled + 1))
+    else
+      say "$RED" "failed: $kind $repository@${sha:0:7}" >&2
+      failures=$((failures + 1))
+    fi
+  done
+  echo "$handled handled, $failures failed"
+  [[ "$failures" -eq 0 ]] || exit 1
+}
+
+main "$@"

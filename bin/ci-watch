@@ -1,0 +1,355 @@
+#!/usr/bin/env bash
+#
+# ci-watch - List the red CIs of my active repositories to hand to ci-dispatch (ags precheck)
+#
+
+set -euo pipefail
+
+MAX_FIXES_PER_RUN=3
+WINDOW_DAYS="${CI_WATCH_WINDOW_DAYS:-30}"
+CONFIG_FILE="${CI_WATCH_CONFIG:-$HOME/.config/ci-watch/repos}"
+HISTORY_DIR="${CI_WATCH_HISTORY_DIR:-$HOME/.local/state/ci-watch}"
+
+usage() {
+  cat << EOF
+Usage: $(basename "$0") [OPTIONS]
+
+Precheck of the ags job ci-watch. Lists the red CIs to hand to
+ci-dispatch, one TSV line each:
+
+  KIND  REPO  BRANCH  SHA  TARGET  KEYS  CHECKS  RUNS  ITEM
+
+  rerun  first red of a sha: re-run its failed jobs once (flaky?)
+  fix    still red after that re-run: open a ci-fix tab (at most
+         $MAX_FIXES_PER_RUN per run, the rest at the next one)
+  wake   red pull request whose branch a Claude of herdr works on, in
+         a worktree: post on that work's navette item ITEM
+
+TARGET is the pull request URL, or - for the default branch. KEYS are
+REPO|SHA|CHECK, joined by ";", what ci-dispatch records once handled.
+CHECKS are the failing GitHub Actions jobs, RUNS their run ids, both
+joined by ";" (matrix job names hold commas).
+
+Watched:
+  - the head of the default branch of each active repository, once
+    every Actions check of it completed (a pending head is skipped);
+  - the head of each open, ready pull request of mine.
+Active repositories: those I pushed to or opened a pull request on in
+the last $WINDOW_DAYS days (GitHub events, remembered across runs),
+plus the "include OWNER/NAME" lines of $CONFIG_FILE, minus its
+"exclude OWNER/NAME" lines.
+
+A Claude counts as working on a branch when herdr runs it in a
+worktree of the repository on that branch, or on a ci-fix/* branch for
+the default branch. A Claude in the main checkout of a pull request's
+branch means I work there: that red is skipped.
+
+State in \$AGS_JOB_STATE_DIR: dispatched (written by ci-dispatch), and
+ignored, repos, red_since (written here through \$AGS_STAGED_STATE_DIR).
+The first run records every current red as ignored and lists nothing.
+
+History in $HISTORY_DIR (CI_WATCH_HISTORY_DIR), read by the job
+workflow-improve:
+  flaky.tsv       REPO SHA CHECK DATE: red, then green once re-run
+  recoveries.tsv  REPO RED_AT GREEN_AT MINUTES: default branch back to green
+
+Exit codes: 0 something to dispatch, 1 nothing (ags skips the run),
+75 GitHub unreachable (ags skips while the outage lasts), 2 error.
+
+Options:
+  -h, --help  Show this help message
+EOF
+}
+
+fail() {
+  echo "ci-watch: $*" >&2
+  exit 2
+}
+
+fail_gh() {
+  local error
+  error="$(head -n 1 "$1")"
+  if grep -qiE 'HTTP (5[0-9][0-9]|429)|timeout|timed out|connection (refused|reset)|could not resolve' "$1"; then
+    echo "GitHub unreachable: $error"
+    exit 75
+  fi
+  fail "gh: $error"
+}
+
+checks_fragment() {
+  cat << 'EOF'
+oid
+committedDate
+statusCheckRollup {
+  contexts(first: 100) {
+    nodes {
+      ... on CheckRun {
+        name
+        status
+        conclusion
+        checkSuite { app { slug } workflowRun { databaseId } }
+      }
+    }
+  }
+}
+EOF
+}
+
+repositories_query() {
+  local repository owner name index=0
+  echo "query {"
+  while IFS= read -r repository; do
+    owner="${repository%%/*}"
+    name="${repository#*/}"
+    printf 'r%s: repository(owner: "%s", name: "%s") { nameWithOwner isArchived defaultBranchRef { name target { ... on Commit {\n%s\n} } } }\n' \
+      "$index" "$owner" "$name" "$(checks_fragment)"
+    index=$((index + 1))
+  done
+  echo "}"
+}
+
+pulls_query() {
+  cat << EOF
+query {
+  viewer { login }
+  search(query: "is:pr is:open author:@me archived:false sort:updated-desc", type: ISSUE, first: 50) {
+    nodes {
+      ... on PullRequest {
+        url
+        isDraft
+        headRefName
+        author { login }
+        repository { nameWithOwner }
+        commits(last: 1) { nodes { commit {
+$(checks_fragment)
+        } } }
+      }
+    }
+  }
+}
+EOF
+}
+
+valid_repository() {
+  [[ "$1" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
+}
+
+config_lines() {
+  [[ -f "$CONFIG_FILE" ]] || return 0
+  awk -v kind="$1" '$1 == kind && NF >= 2 { print tolower($2) }' "$CONFIG_FILE"
+}
+
+active_repositories() {
+  local now="$1" events="$2" memory="$3" cutoff
+  cutoff=$((now - WINDOW_DAYS * 86400))
+  {
+    jq -r --argjson now "$now" '
+      .[] | select(.type == "PushEvent" or .type == "PullRequestEvent" or .type == "CreateEvent")
+      | "\(.repo.name | ascii_downcase)\t\($now)"' "$events"
+    cat "$memory" 2> /dev/null || true
+  } | awk -F '\t' -v cutoff="$cutoff" '$2 >= cutoff { if ($2 > seen[$1]) seen[$1] = $2 } END { for (r in seen) print r "\t" seen[r] }' \
+    | sort
+}
+
+failing_rows() {
+  jq -r '
+    def actions: [.statusCheckRollup.contexts.nodes[]? | select(.checkSuite.app.slug == "github-actions")];
+    def red: ["FAILURE", "TIMED_OUT", "STARTUP_FAILURE"];
+    .[]
+    | . as $c
+    | ($c.commit | actions) as $checks
+    | select(($checks | length) > 0 and all($checks[]; .status == "COMPLETED"))
+    | [$checks[] | select(.conclusion as $x | red | index($x))] as $failed
+    | if ($failed | length) > 0 then
+        ["red", $c.repository, $c.branch, $c.commit.oid, $c.target, $c.commit.committedDate,
+         ($failed | map(.name) | unique | join(";")),
+         ($failed | map(.checkSuite.workflowRun.databaseId | tostring) | unique | join(";"))]
+      else
+        ["green", $c.repository, $c.branch, $c.commit.oid, $c.target, $c.commit.committedDate, "", ""]
+      end
+    | @tsv'
+}
+
+default_branch_commits() {
+  jq '[.data[]? | select(. != null and (.isArchived | not) and .defaultBranchRef.target.oid != null)
+       | {repository: (.nameWithOwner | ascii_downcase), branch: .defaultBranchRef.name,
+          target: "-", commit: .defaultBranchRef.target}]'
+}
+
+pull_commits() {
+  jq '.data.viewer.login as $me
+      | [.data.search.nodes[]
+         | select(.url != null and (.isDraft | not) and .author.login == $me and .commits.nodes[0].commit.oid != null)
+         | {repository: (.repository.nameWithOwner | ascii_downcase), branch: .headRefName,
+            target: .url, commit: .commits.nodes[0].commit}]'
+}
+
+repository_of() {
+  git -C "$1" remote get-url origin 2> /dev/null \
+    | sed -E 's#^(git@[^:]+:|ssh://git@[^/]+/|https?://[^/]+/)##; s#\.git$##; s#/$##' \
+    | tr '[:upper:]' '[:lower:]'
+}
+
+item_key_of() {
+  local cwd="$1" git_dir common_dir top primary
+  git_dir="$(cd "$cwd" && cd "$(git rev-parse --git-dir)" && pwd -P)" || return 0
+  common_dir="$(cd "$cwd" && cd "$(git rev-parse --git-common-dir)" && pwd -P)" || return 0
+  [[ "$git_dir" != "$common_dir" ]] || return 0
+  top="$(git -C "$cwd" rev-parse --show-toplevel)" || return 0
+  primary="$(dirname "$common_dir")"
+  printf 'worktree:%s:%s' "$(basename "$primary")" "$(basename "$top")"
+}
+
+live_branches() {
+  local agents cwd repository branch
+  agents="$(herdr agent list 2> /dev/null)" || fail "unreadable herdr agents"
+  printf '%s' "$agents" | jq -r '.result.agents[] | select(.agent == "claude") | .cwd // empty' | sort -u | while IFS= read -r cwd; do
+    [[ -d "$cwd" ]] || continue
+    repository="$(repository_of "$cwd" || true)"
+    branch="$(git -C "$cwd" rev-parse --abbrev-ref HEAD 2> /dev/null || true)"
+    [[ -z "$repository" || -z "$branch" ]] || printf '%s\t%s\t%s\n' "$repository" "$branch" "$(item_key_of "$cwd")"
+  done
+}
+
+live_item_for() {
+  local repository="$1" branch="$2" target="$3" live="$4"
+  awk -F '\t' -v repo="$repository" -v branch="$branch" -v pr="$target" '
+    $1 != repo { next }
+    pr != "-" && $2 == branch { print ($3 == "" ? "-" : $3); exit }
+    pr == "-" && $2 ~ /^ci-fix\// && $3 != "" { print $3; exit }' "$live"
+}
+
+seen() {
+  grep -qxF "$1" "$2"
+}
+
+record_history() {
+  local file="$HISTORY_DIR/$1" line="$2"
+  mkdir -p "$HISTORY_DIR"
+  [[ -f "$file" ]] && grep -qxF "$line" "$file" && return 0
+  printf '%s\n' "$line" >> "$file"
+}
+
+epoch_of() {
+  local stamp="$1"
+  date -u -j -f '%Y-%m-%dT%H:%M:%SZ' "$stamp" +%s 2> /dev/null || date -u -d "$stamp" +%s
+}
+
+main() {
+  [[ "${1:-}" != "-h" && "${1:-}" != "--help" ]] || { usage; exit 0; }
+  [[ $# -eq 0 ]] || { usage >&2; exit 2; }
+  [[ -n "${AGS_JOB_STATE_DIR:-}" && -d "$AGS_JOB_STATE_DIR" ]] || fail "AGS_JOB_STATE_DIR is not a directory"
+  [[ -n "${AGS_STAGED_STATE_DIR:-}" && -d "$AGS_STAGED_STATE_DIR" ]] || fail "AGS_STAGED_STATE_DIR is not a directory"
+  command -v gh > /dev/null || fail "gh not found"
+  command -v jq > /dev/null || fail "jq not found"
+
+  local now first_run=false known repositories commits rows live ignored_now red_since
+  local state repository branch sha target committed checks runs keys check key item red_at login fixes=0
+  trap 'echo "ci-watch: failed at line $LINENO" >&2; exit 2' ERR
+  WORK="$(mktemp -d)"
+  trap 'rm -rf "$WORK"' EXIT
+  now="$(date -u +%s)"
+  known="$WORK/known"
+  [[ -f "$AGS_JOB_STATE_DIR/dispatched" || -f "$AGS_JOB_STATE_DIR/ignored" ]] || first_run=true
+  { cat "$AGS_JOB_STATE_DIR/dispatched" "$AGS_JOB_STATE_DIR/ignored" 2> /dev/null || true; } | sort -u > "$known"
+
+  gh api graphql -f query="$(pulls_query)" > "$WORK/pulls.json" 2> "$WORK/gh.err" || fail_gh "$WORK/gh.err"
+  login="$(jq -r '.data.viewer.login // empty' "$WORK/pulls.json")"
+  [[ -n "$login" ]] || fail "gh: no viewer login"
+  gh api "/users/$login/events?per_page=100" --paginate 2> "$WORK/gh.err" | jq -s 'add // []' > "$WORK/events" \
+    || fail_gh "$WORK/gh.err"
+  active_repositories "$now" "$WORK/events" "$AGS_JOB_STATE_DIR/repos" > "$AGS_STAGED_STATE_DIR/repos"
+
+  repositories="$WORK/repositories"
+  {
+    cut -f1 "$AGS_STAGED_STATE_DIR/repos"
+    config_lines include
+  } | sort -u | grep -vxF -f <(config_lines exclude; echo '#none#') | while IFS= read -r repository; do
+    valid_repository "$repository" && echo "$repository"
+  done > "$repositories" || true
+
+  commits="$WORK/commits"
+  echo '[]' > "$commits"
+  if [[ -s "$repositories" ]]; then
+    repositories_query < "$repositories" > "$WORK/query"
+    gh api graphql -f query="$(cat "$WORK/query")" 2> "$WORK/gh.err" | default_branch_commits > "$commits" \
+      || fail_gh "$WORK/gh.err"
+  fi
+  pull_commits < "$WORK/pulls.json" > "$WORK/pulls"
+  jq -s 'add' "$commits" "$WORK/pulls" | failing_rows > "$WORK/states"
+
+  red_since="$WORK/red_since"
+  cp "$AGS_JOB_STATE_DIR/red_since" "$red_since" 2> /dev/null || : > "$red_since"
+  rows="$WORK/rows"
+  ignored_now="$WORK/ignored"
+  : > "$rows"
+  : > "$ignored_now"
+  live=""
+  while IFS=$'\t' read -r state repository branch sha target committed checks runs; do
+    if [[ "$state" == "green" ]]; then
+      if [[ "$target" == "-" ]] && grep -q "^$repository"$'\t' "$red_since"; then
+        red_at="$(awk -F '\t' -v repo="$repository" '$1 == repo { print $2 }' "$red_since")"
+        record_history recoveries.tsv "$repository"$'\t'"$red_at"$'\t'"$committed"$'\t'"$((($(epoch_of "$committed") - $(epoch_of "$red_at")) / 60))"
+        grep -v "^$repository"$'\t' "$red_since" > "$WORK/red_since.new" || true
+        mv "$WORK/red_since.new" "$red_since"
+      fi
+      if seen "rerun|$repository|$sha" "$known"; then
+        while IFS= read -r check; do
+          [[ -z "$check" ]] || record_history flaky.tsv "$repository"$'\t'"$sha"$'\t'"$check"$'\t'"$committed"
+        done < <(grep -F "rerun-check|$repository|$sha|" "$known" | cut -d'|' -f4-)
+      fi
+      continue
+    fi
+    if [[ "$target" == "-" ]] && ! grep -q "^$repository"$'\t' "$red_since"; then
+      printf '%s\t%s\n' "$repository" "$committed" >> "$red_since"
+    fi
+    keys=""
+    while IFS= read -r check; do
+      key="$repository|$sha|$check"
+      if ! seen "$key" "$known" && ! seen "fix|$key" "$known" && ! seen "wake|$key" "$known"; then
+        keys="${keys:+$keys;}$key"
+      fi
+    done < <(printf '%s\n' "$checks" | tr ';' '\n')
+    [[ -n "$keys" ]] || continue
+    if $first_run; then
+      printf '%s\n' "$keys" | tr ';' '\n' >> "$ignored_now"
+      continue
+    fi
+    if ! seen "rerun|$repository|$sha" "$known"; then
+      printf 'rerun\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t-\n' "$repository" "$branch" "$sha" "$target" "$keys" "$checks" "$runs" >> "$rows"
+      continue
+    fi
+    if [[ -z "$live" ]]; then
+      live="$WORK/live"
+      live_branches > "$live"
+    fi
+    item="$(live_item_for "$repository" "$branch" "$target" "$live")"
+    if [[ "$item" == "-" ]]; then
+      printf '%s\n' "$keys" | tr ';' '\n' >> "$ignored_now"
+    elif [[ -n "$item" ]]; then
+      printf 'wake\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$repository" "$branch" "$sha" "$target" "$keys" "$checks" "$runs" "$item" >> "$rows"
+    elif [[ "$fixes" -lt "$MAX_FIXES_PER_RUN" ]]; then
+      printf 'fix\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t-\n' "$repository" "$branch" "$sha" "$target" "$keys" "$checks" "$runs" >> "$rows"
+      fixes=$((fixes + 1))
+    fi
+  done < "$WORK/states"
+
+  cp "$red_since" "$AGS_STAGED_STATE_DIR/red_since"
+  if [[ -s "$ignored_now" ]]; then
+    { cat "$AGS_JOB_STATE_DIR/ignored" 2> /dev/null || true; cat "$ignored_now"; } | sort -u > "$AGS_STAGED_STATE_DIR/ignored"
+  elif $first_run; then
+    : > "$AGS_STAGED_STATE_DIR/ignored"
+  fi
+
+  if [[ ! -s "$rows" ]]; then
+    if $first_run; then
+      echo "first run: $(wc -l < "$ignored_now" | tr -d ' ') red checks recorded, none dispatched"
+    else
+      echo "nothing new in $(wc -l < "$repositories" | tr -d ' ') repositories ($(wc -l < "$ignored_now" | tr -d ' ') skipped for a live session)"
+    fi
+    exit 1
+  fi
+  cat "$rows"
+}
+
+main "$@"

@@ -1,0 +1,208 @@
+#!/usr/bin/env bats
+#
+# ci-watch (ags precheck) and ci-dispatch (its hand-off) against a
+# stubbed gh and navette and fake-herdr, with the real herdr-dispatch
+# in between.
+#
+
+load helpers
+
+setup() {
+  setup_sandbox
+  export PATH="$PATH:$(dirname "$(command -v jq)")"
+  export AGS_JOB_STATE_DIR="$BATS_TEST_TMPDIR/job-state"
+  export AGS_STAGED_STATE_DIR="$BATS_TEST_TMPDIR/staged"
+  export CI_WATCH_HISTORY_DIR="$BATS_TEST_TMPDIR/history"
+  export FAKE_HERDR_WORLD="$BATS_TEST_TMPDIR/world"
+  export HERDR_DISPATCH_STATE_DIR="$BATS_TEST_TMPDIR/dispatch-state"
+  mkdir -p "$AGS_JOB_STATE_DIR" "$AGS_STAGED_STATE_DIR" "$FAKE_HERDR_WORLD/agents" "$FAKE_HERDR_WORLD/workspaces"
+  cp "$REPO_ROOT/test/fixtures/herdr-dispatch/fake-herdr" "$STUB_DIR/herdr"
+  chmod +x "$STUB_DIR/herdr"
+  printf '1\tHome\t%s' "$HOME" > "$FAKE_HERDR_WORLD/workspaces/w1"
+  echo '[]' > "$BATS_TEST_TMPDIR/events"
+  echo '[]' > "$BATS_TEST_TMPDIR/repos"
+  echo '[]' > "$BATS_TEST_TMPDIR/pulls"
+  stub gh "case \"\$*\" in
+  run\ rerun*) [[ ! -f '$BATS_TEST_TMPDIR/rerun-refused' ]] ;;
+  *events*) cat '$BATS_TEST_TMPDIR/events' ;;
+  *author:@me*) jq '{data: {viewer: {login: \"me\"}, search: {nodes: .}}}' '$BATS_TEST_TMPDIR/pulls' ;;
+  *) jq '{data: (to_entries | map({key: \"r\\(.key)\", value: .value}) | from_entries)}' '$BATS_TEST_TMPDIR/repos' ;;
+esac"
+  stub navette
+  touch "$AGS_JOB_STATE_DIR/ignored"
+  mkdir -p "$HOME/work"
+}
+
+teardown() {
+  pkill -f "$BATS_TEST_TMPDIR" 2> /dev/null || true
+}
+
+commit_with() {
+  local sha="$1" check="$2" conclusion="$3" run="$4"
+  jq -n --arg sha "$sha" --arg check "$check" --arg conclusion "$conclusion" --argjson run "$run" \
+    '{oid: $sha, committedDate: "2026-12-04T10:00:00Z",
+      statusCheckRollup: {contexts: {nodes: [{name: $check, status: "COMPLETED", conclusion: $conclusion,
+        checkSuite: {app: {slug: "github-actions"}, workflowRun: {databaseId: $run}}}]}}}'
+}
+
+default_branch() {
+  local repository="$1" sha="$2" conclusion="${3:-FAILURE}" run="${4:-100}"
+  jq --arg repository "$repository" --argjson commit "$(commit_with "$sha" test "$conclusion" "$run")" \
+    '[.[] | select(.nameWithOwner != $repository)]
+     + [{nameWithOwner: $repository, isArchived: false, defaultBranchRef: {name: "main", target: $commit}}]' \
+    "$BATS_TEST_TMPDIR/repos" > "$BATS_TEST_TMPDIR/repos.new"
+  mv "$BATS_TEST_TMPDIR/repos.new" "$BATS_TEST_TMPDIR/repos"
+  jq --arg repository "$repository" '. + [{type: "PushEvent", repo: {name: $repository}}]' \
+    "$BATS_TEST_TMPDIR/events" > "$BATS_TEST_TMPDIR/events.new"
+  mv "$BATS_TEST_TMPDIR/events.new" "$BATS_TEST_TMPDIR/events"
+}
+
+pull_request() {
+  local url="$1" branch="$2" sha="$3" author="${4:-me}" run="${5:-200}"
+  jq --arg url "$url" --arg branch "$branch" --arg author "$author" --argjson commit "$(commit_with "$sha" test FAILURE "$run")" \
+    '. + [{url: $url, isDraft: false, headRefName: $branch, author: {login: $author},
+           repository: {nameWithOwner: ($url | split("/")[3:5] | join("/"))},
+           commits: {nodes: [{commit: $commit}]}}]' \
+    "$BATS_TEST_TMPDIR/pulls" > "$BATS_TEST_TMPDIR/pulls.new"
+  mv "$BATS_TEST_TMPDIR/pulls.new" "$BATS_TEST_TMPDIR/pulls"
+}
+
+precheck() {
+  rm -rf "$AGS_STAGED_STATE_DIR" && mkdir -p "$AGS_STAGED_STATE_DIR"
+  "$REPO_ROOT/bin/ci-watch"
+}
+
+promote() {
+  local entry
+  for entry in "$AGS_STAGED_STATE_DIR"/*; do
+    [[ -e "$entry" ]] || continue
+    mv "$entry" "$AGS_JOB_STATE_DIR/"
+  done
+}
+
+run_job() {
+  local output status=0
+  output="$(precheck)" || status=$?
+  if [[ "$status" -eq 1 ]]; then
+    promote
+    return 1
+  fi
+  [[ "$status" -eq 0 ]] || return "$status"
+  printf 'Preprompt: never ask questions.\n\n%s\n' "$output" | "$REPO_ROOT/bin/ci-dispatch" > /dev/null || return 9
+  promote
+}
+
+tabs_created() {
+  cat "$FAKE_HERDR_WORLD/tabs" 2> /dev/null || true
+}
+
+reruns() {
+  stub_calls gh | grep '^run rerun' || true
+}
+
+wait_for_tabs() {
+  local deadline=$((SECONDS + 20))
+  while [[ $SECONDS -lt $deadline ]]; do
+    [[ "$(tabs_created | grep -c .)" -ge "$1" ]] && return 0
+    sleep 0.3
+  done
+  echo "timed out waiting for $1 tabs: $(tabs_created)"
+  return 1
+}
+
+prompt_of() {
+  local deadline=$((SECONDS + 20))
+  while [[ $SECONDS -lt $deadline && ! -s "$FAKE_HERDR_WORLD/agents/$1/prompts" ]]; do
+    sleep 0.3
+  done
+  cat "$FAKE_HERDR_WORLD/agents/$1/prompts" 2> /dev/null || true
+}
+
+@test "a new red on a default branch is re-run once, then opens one ci-fix tab, and is not listed again" {
+  default_branch acme/app abc1234 FAILURE 4242
+  run_job
+  assert_equal "$(reruns)" "run rerun 4242 --failed -R acme/app"
+  assert_equal "$(tabs_created)" ""
+  run_job
+  wait_for_tabs 1
+  assert_equal "$(tabs_created | cut -f2)" "ci-app-main"
+  assert_contains "$(prompt_of ci-app-main)" "Load the ci-fix skill"
+  assert_contains "$(prompt_of ci-app-main)" "https://github.com/acme/app/actions/runs/4242"
+  run precheck
+  assert_equal "$status" 1
+  assert_equal "$(reruns | grep -c .)" "1"
+}
+
+@test "a red that turns green after its re-run goes to the flaky registry, not to a tab" {
+  default_branch acme/app abc1234 FAILURE 4242
+  run_job
+  default_branch acme/app abc1234 SUCCESS 4242
+  run run_job
+  assert_equal "$status" 1
+  assert_equal "$(tabs_created)" ""
+  assert_equal "$(cut -f1-3 "$CI_WATCH_HISTORY_DIR/flaky.tsv")" "acme/app	abc1234	test"
+}
+
+@test "the first run records the existing reds without listing anything" {
+  rm "$AGS_JOB_STATE_DIR/ignored"
+  default_branch acme/app abc1234
+  pull_request https://github.com/acme/app/pull/7 feature/x def5678
+  run run_job
+  assert_equal "$status" 1
+  assert_equal "$(reruns)" ""
+  run precheck
+  assert_equal "$status" 1
+  assert_equal "$(tabs_created)" ""
+}
+
+@test "a red pull request whose branch a Claude works on in a worktree wakes its item instead of opening a tab" {
+  mkdir -p "$HOME/work/app"
+  git -C "$HOME/work/app" init -q -b main
+  git -C "$HOME/work/app" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init
+  git -C "$HOME/work/app" remote add origin git@github.com:acme/app.git
+  git -C "$HOME/work/app" worktree add -q -b feature/x "$HOME/work/app-worktrees/fix-x"
+  mkdir -p "$FAKE_HERDR_WORLD/agents/w1:p7"
+  echo w1 > "$FAKE_HERDR_WORLD/agents/w1:p7/workspace_id"
+  echo working > "$FAKE_HERDR_WORLD/agents/w1:p7/status"
+  echo "$HOME/work/app-worktrees/fix-x" > "$FAKE_HERDR_WORLD/agents/w1:p7/cwd"
+  pull_request https://github.com/acme/app/pull/7 feature/x def5678
+  run_job
+  run_job
+  assert_equal "$(tabs_created)" ""
+  assert_contains "$(stub_calls navette)" "post --key worktree:app:fix-x --status waiting"
+  run precheck
+  assert_equal "$status" 1
+}
+
+@test "four reds at once open three tabs, then the fourth at the next run" {
+  local repository
+  for repository in acme/one acme/two acme/three acme/four; do
+    default_branch "$repository" abc1234
+  done
+  run_job
+  run_job
+  wait_for_tabs 3
+  assert_equal "$(tabs_created | grep -c .)" "3"
+  run_job
+  wait_for_tabs 4
+  assert_equal "$(tabs_created | cut -f2 | sort | tr '\n' ' ')" "ci-four-main ci-one-main ci-three-main ci-two-main "
+}
+
+@test "a red pull request of someone else is ignored" {
+  pull_request https://github.com/acme/app/pull/9 feature/theirs def5678 alice
+  run run_job
+  assert_equal "$status" 1
+  run run_job
+  assert_equal "$status" 1
+  assert_equal "$(reruns)" ""
+  assert_equal "$(tabs_created)" ""
+}
+
+@test "a re-run GitHub refuses does not loop: the red goes to a ci-fix tab at the next run" {
+  touch "$BATS_TEST_TMPDIR/rerun-refused"
+  default_branch acme/app abc1234 FAILURE 4242
+  run_job
+  run_job
+  wait_for_tabs 1
+  assert_equal "$(tabs_created | cut -f2)" "ci-app-main"
+}

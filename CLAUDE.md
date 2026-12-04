@@ -60,6 +60,7 @@ Before committing:
 Behaviour tests exist only where a bug costs data or exposure
 (install.sh, migration, upload-assets prepare, gh-media-log purge,
 tidy-commits, agentic-review publish, review-watch and review-dispatch,
+ci-watch and ci-dispatch,
 block-secrets, block-hook-bypass and block-plan-only hooks, global
 git hooks, herdr-dispatch queue and new tabs,
 cve-watch outbound requests and memory, meeting-watch renames and

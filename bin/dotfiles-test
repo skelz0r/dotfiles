@@ -36,7 +36,7 @@ Suites:
   tests     behaviour tests: install.sh, migration, upload-assets prepare,
             gh-media-log, tidy-commits, agentic-review, block-secrets,
             block-hook-bypass, block-plan-only, git-hooks, herdr-dispatch,
-            cve-watch, meeting-watch, ci-slot, rubocop-ratchet and the
+            cve-watch, meeting-watch, ci-watch, ci-slot, rubocop-ratchet and the
             opt-in of the global
             RuboCop cops; specs of the cops (rspec)
 
