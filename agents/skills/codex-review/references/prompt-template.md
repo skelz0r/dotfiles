@@ -46,6 +46,9 @@ Report concrete defects with file:line and a failing scenario. For each one, nam
 "unscoped query on a soft-deleted association") and list every other instance of that class in the
 diff, so all of them get fixed at once. Skip style nits. If you find nothing real in a section, say
 so plainly instead of inventing findings.
+
+Start each defect with one line of its own, exactly `FINDING: <path>:<line> | <title in one line>`,
+then its explanation. Write no such line for anything that is not a defect.
 ```
 
 ## Section notes
@@ -96,7 +99,13 @@ comes back otherwise, and every repeat costs a round.
 **Class of defect.** One instance per pass is how a review drags on for rounds: naming the class
 makes the author sweep the diff once.
 
-**Anti-fabrication clause.** Keep the last sentence verbatim. Without it a high-effort run pads the
+**FINDING lines.** Keep them verbatim. In thorough mode (`codex-review.sh --runs 3`) the script
+reads them to hand each fresh run what the earlier ones reported, and to stop at the first run that
+adds nothing; it refuses `--runs` on a prompt without them. Write nothing about the earlier runs
+yourself: the script appends that block to runs 2 and 3, with the order to look elsewhere and to
+report nothing rather than pad.
+
+**Anti-fabrication clause.** Keep the "nothing real" sentence verbatim. Without it a high-effort run pads the
 report with speculative findings to look thorough.
 
 ## Sandbox note

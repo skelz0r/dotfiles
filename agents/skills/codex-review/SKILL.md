@@ -59,6 +59,18 @@ already covered by tests.
 State the score and the chosen rung to the user in one line before running — it is a judgement they
 may want to override.
 
+At `high` and `xhigh`, the first pass, the one reading the whole branch, runs in thorough mode: up to three fresh Codex
+runs at the same effort, each told what the earlier ones reported. A single run anchors on the first
+obvious defects and misses the others when a diff holds several. Fin measured the same on its
+approving reviewer ("when an agent finds 1–2 glaring issues, it becomes anchored on them"): after
+trying more turns in the same session, it settled on up to three fresh runs, each given the issues
+already found and asked for something else. Like Fin, keep it to the first review, for the cost and
+the latency: later passes, a new-work series included, read only a part of the branch, and a
+`medium` diff rarely hides a second defect worth two more runs. Replayed on the first pass of
+local_events#391 (2,200 lines, `xhigh`), runs 2 and 3 added 5 real defects to the 10 of run 1 in
+13 more minutes, two of which no pass of the original series had raised. Runs 2 and 3 keep the rung of the first: a lower one would miss what the first missed
+for the same reason.
+
 Model: inherit whatever `~/.codex/config.toml` sets. Only name a model when the user asks for one, or
 to downshift to a faster one on a trivial diff. `xhigh` is verified working in this setup; an
 unrecognised effort value is not rejected loudly, so stay on the ladder above.
@@ -81,12 +93,21 @@ Read `references/prompt-template.md` and fill it in. Non-negotiable parts:
 - **A test-quality item**: would the new specs actually fail against the pre-change code?
 - **The anti-fabrication clause**, verbatim: high effort without it pads the report with
   speculation to look thorough.
+- **The `FINDING:` line**, verbatim: thorough mode reads it to tell the runs apart.
 
 ### 4. Run it
 
 ```bash
 ~/.claude/skills/codex-review/scripts/codex-review.sh <prompt-file> [effort] [model]
+~/.claude/skills/codex-review/scripts/codex-review.sh --runs 3 <prompt-file> xhigh   # thorough first pass
 ```
+
+With `--runs 3`, each run is a new `codex exec --ephemeral`, never a resumed session: a fresh context
+is the whole point. Runs 2 and 3 get the prompt plus the `FINDING:` lines already reported, with the
+order to look elsewhere and to report nothing rather than pad. The script stops at the first run
+that adds no new `file:line` (a finding without a line is compared by title), and prints each
+run's report, then every finding deduplicated with the run that raised it, and the directory
+holding the prompts and reports.
 
 Read-only sandbox is pinned in the script. Do not remove it: a typical `~/.codex/config.toml` runs
 `danger-full-access` with `approval_policy = "never"`, which inherited would let a review rewrite the
@@ -95,8 +116,9 @@ working tree.
 Call the scripts by their absolute path from the reviewed project, never after a `cd` into the
 skill: both refuse to run inside the repository that holds them.
 
-Run it in the background — `xhigh` takes minutes. The report is the last block of stdout, printed
-twice (streamed, then as the final message).
+Run it in the background — `xhigh` takes minutes, three runs up to three times that. With one run
+the report is the last block of stdout, printed twice (streamed, then as the final message); with
+`--runs`, read the reports printed after the last `=== codex-review:` line.
 
 Write the prompt file with the file-writing tool first, pasting in the output of
 `agentic-review known` for a later pass, and launch only the scripts in the background command,
@@ -107,6 +129,10 @@ check that a `codex exec` process runs (`pgrep -fl 'codex exec'`); if none, the 
 before Codex, stop it and relaunch.
 
 ### 5. Triage, do not auto-apply
+
+In thorough mode, triage once, after the last run, on the findings of every run together. The script
+only drops repeats at the same `file:line`: merge by hand the same defect reported at two lines,
+and keep the run that raised it first.
 
 Sort every finding into one of four buckets and say which is which:
 
@@ -153,7 +179,10 @@ through more than fifty overnight rounds this way, 59% of the repeated findings 
 since the first pass; capping the rounds and re-reviewing only the new diff took the pull requests
 needing five rounds or more from 8.9% to 1.5%.
 
-- The first pass reads the whole branch. Every later pass reads only the fixes
+- The first pass reads the whole branch, in thorough mode at `high` and above. Its runs are one pass:
+  they come before any fix and read the same diff, so they count once toward the cap below and
+  for `gate`.
+- Every later pass reads only the fixes
   (`git range-diff <base> <head reviewed> HEAD`), never the whole branch again.
 - Every later prompt lists what is already triaged, from `scripts/agentic-review known`, and asks
   Codex not to report it again (see the template).
@@ -223,6 +252,11 @@ Record as you go, never reconstruct afterwards:
 
 - `start` right before running Codex: it snapshots the diff the pass reads (per-file patch-ids of
   `git diff <merge-base>..HEAD`), so commit first.
+- In thorough mode, one `start` for all the runs, then `agentic-review runs <n>` with the number of
+  runs made (the last, empty one included), and `--run <k>` on each `finding` from the run that
+  raised it first. The pass table shows "Codex, xhigh, 3 runs" and the fixed findings "Codex 1,
+  run 2": the verdicts per run, read back across pull requests, are what tells whether runs 2 and 3
+  pay for themselves.
 - One `finding` per triaged finding, when it is triaged. Kinds: security, bug, product, perf,
   design, test, docs, nit. Keep Codex's severity (`--severity P1`) when it gave one. `--commit` is
   followed through autosquash by its subject.
