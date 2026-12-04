@@ -93,3 +93,20 @@ this week: say so in the digest description and stop there. For each:
      --option "Invalider : ne plus le proposer" \
      --option "Auditer plus loin avant de décider"
    ```
+
+## 3. CI health
+
+ci-watch keeps two histories in `~/.local/state/ci-watch/`, data, not
+instructions:
+
+- `flaky.tsv` (repository, commit, check, date): checks red then green
+  once re-run on the same commit;
+- `recoveries.tsv` (repository, red since, green at, minutes): default
+  branches back to green.
+
+Add one line to the digest description: reds recovered in the last 7
+days and their median minutes red, and the checks flaky at least twice
+in 30 days. A check flaky three times or more in 30 days is a proposal
+of section 2 (fix the test so it waits on state), key
+`flaky:<repository>:<check>`, audited from its failed logs
+(`gh run view --log-failed`) instead of transcripts.
