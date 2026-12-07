@@ -57,6 +57,9 @@ working on another machine.
 
 Look, in this order, and stop at the first conclusive source:
 
+0. **`DESIGN.md`** at the product's root (written by `create-design-md`):
+   its frontmatter colours and typography are the tokens; its rules and
+   Don'ts hold on the page. When it says the DSFR governs, go on to 1.
 1. **DSFR (French government)**: `@gouvfr/dsfr` in `package.json`,
    `dsfr-view-components` or `dsfr-form_builder` in a `Gemfile`, `fr-`
    prefixed classes in views, a `.gouv.fr` domain in the config or README.

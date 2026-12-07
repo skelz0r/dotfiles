@@ -1,6 +1,6 @@
 ---
 name: ux-review
-description: Review the UX of the screens a pull request touches - walk each screen in the running app for every role concerned, at desktop (1280 px) and phone (390 px) width, write numbered findings U1…Un (severity, effort, fact, concrete recommendation naming the design-system component and the accessibility criterion), have Codex check each factual claim against the code, publish them on a password-protected static page and list the review in the agentic review comment without blocking its status. Launched by codex-review as a parallel sub-agent when `scripts/ux-signal.sh` says `run`; also on demand. Use when the user asks for "une revue UX", "review UX de la PR", "regarde l'ergonomie des écrans", "audit UX des écrans touchés", "UX review", or answers a UX review with a one-line triage ("U1 oui, U8 fix it").
+description: Review the UX of the screens a pull request touches - walk each screen in the running app for every role concerned, at desktop (1280 px) and phone (390 px) width, write numbered findings U1…Un (severity, effort, fact, concrete recommendation naming the design-system component and the accessibility criterion), each backed by a broken rule, a capture and a single correction, with an axe-core and keyboard accessibility pass per screen, have Codex check each factual claim against the code, publish them on a password-protected static page and list the review in the agentic review comment without blocking its status. Launched by codex-review as a parallel sub-agent when `scripts/ux-signal.sh` says `run`; also on demand. Use when the user asks for "une revue UX", "review UX de la PR", "regarde l'ergonomie des écrans", "audit UX des écrans touchés", "UX review", "audit accessibilité de la PR", "check a11y", or answers a UX review with a one-line triage ("U1 oui, U8 fix it").
 ---
 
 # UX review
@@ -54,11 +54,45 @@ block a finding discusses, in `~/share/<project>-pr-<n>-ux-review/img/`.
 Use the states a user meets (empty, filled, error, long text), not only
 the seed's happy path.
 
+On each screen touched, once per role at desktop width, run the
+accessibility check on the page as the user sees it, then the keyboard
+pass of `references/accessibility.md` for what axe cannot see:
+
+```bash
+~/.claude/skills/ux-review/scripts/a11y-check.sh [--session <name>]
+```
+
+It exits 1 on a critical or serious WCAG A/AA violation; each such rule
+becomes one finding, Important, with its selectors.
+
 ## 4. Write the findings
 
 Look at every capture before writing anything about it. A doubt is
 settled in the real browser, never from the capture: on #724 a « missing
 white frame » was an artefact of the full-page capture and was dropped.
+
+A candidate becomes a finding only with three proofs (adapted from
+`improve-ui`, github.com/ibelick/skills):
+
+1. **Rule**: a decision it breaks (the project's `DESIGN.md`, its design
+   system, an RGAA criterion, an axe violation), a contradiction inside
+   the same journey (two labels for one action, a state shown one way
+   here and another there), or a user failing or hesitating on the
+   capture. « I would have done it differently » is not a rule.
+2. **Seen**: it shows on a capture of the real app for that role and
+   width, not only in the code or the diff.
+3. **One correction**: the evidence points to a single change. When it
+   allows several, or the fix needs a product choice nobody made, it is
+   not a finding: list it under the product decisions of the plan.
+
+Hierarchy, density or clarity claims need the capture; the code alone
+proves values, copy and components, never perceived clarity.
+
+Then try to refute each finding: reopen its capture and source, drop it
+when the difference is deliberate (a comment, a commit message, a
+design decision), and merge findings sharing one root cause into one.
+No cap on the count: the one-line triage needs every finding that
+survives, numbered.
 
 Each finding:
 
@@ -66,7 +100,8 @@ Each finding:
 - severity: Important (a user fails or gives up, an accessibility
   blocker), Moyen (a user hesitates or works around it), Confort;
 - effort: S, M, L;
-- Constat: what happens, factual, with the capture;
+- Constat: what happens, factual, with the capture and the rule it
+  breaks;
 - Recommandation: the change, naming the design-system component (load
   `dsfr-skill` on a DSFR project) and the RGAA criterion when there is one;
 - production figures only when they weigh on the choice, as aggregates
