@@ -1,6 +1,6 @@
 ---
 name: pre-manual-review-pr
-description: First triage of a GitHub pull request on which the user's review is requested, to see whether it will be long before starting it — what the PR does in plain words, its size and estimated review time, its risk when not low, 2 to 4 points to look at linked to the code with short diff snippets, and read-only proofs (CI, cited texts, current page) — written to a navette inbox item that waits for the user, with Approuver / review complète / archive options. Read-only on GitHub and on the code until the user clicks: nothing is posted, no branch is checked out. Use when the review-watch ags job opens a tab on a review request, when the user says "regarde si cette review sera longue", "trie cette PR avant que je la relise", "pre-review", "combien de temps pour relire X", or passes a pull request URL (or owner/name#12) asking how big a review it is. The review itself is the manual-review-pr skill.
+description: First triage of a GitHub pull request on which the user's review is requested, to see whether it will be long before starting it — what the PR does in plain words, its size and estimated review time, its risk when not low, 2 to 4 points to look at linked to the code with short diff snippets, and read-only proofs (CI, cited texts, current page) — written to a navette inbox item that waits for the user, with Approuver et merger / Approuver seulement / review complète / archive options. Read-only on GitHub and on the code until the user clicks: nothing is posted, no branch is checked out. Use when the review-watch ags job opens a tab on a review request, when the user says "regarde si cette review sera longue", "trie cette PR avant que je la relise", "pre-review", "combien de temps pour relire X", or passes a pull request URL (or owner/name#12) asking how big a review it is. The review itself is the manual-review-pr skill.
 ---
 
 # Pre manual review
@@ -8,11 +8,12 @@ description: First triage of a GitHub pull request on which the user's review is
 Someone asked the user to review a pull request they do not own. Before
 opening it, the user wants to read in the navette inbox « X ajoute
 telle chose, doc seule, ~10 min, regarde ces 2 points (liens) », and
-approve it right away, review it fully, or leave it. Until the user
+approve and merge it right away, approve it only, review it fully, or
+leave it. Until the user
 clicks, this skill only reads the pull request and writes the inbox
-item: it never comments, approves, requests changes, checks out,
-fetches nor edits a file. Approving or the full review
-(`manual-review-pr`) comes on the user's word.
+item: it never comments, approves, requests changes, merges, checks
+out, fetches nor edits a file. Approving, merging or the full review
+(`manual-review-pr`) come on the user's word.
 
 Argument: the pull request, as a URL or `owner/name#12`.
 
@@ -84,7 +85,7 @@ the diff it is about, in a fenced `diff` block (at most ~5 lines).
 
 Facts that save the user a check, gathered without leaving read-only
 (no checkout, no worktree, no test run): they are facts, never a
-verdict, since an « Approuver » button sits one click away.
+verdict, since an « Approuver et merger » button sits one click away.
 
 - CI: `gh pr checks <PR>`, state on the head commit.
 - A cited text (law article, RFC, spec, issue): fetch it and link it
@@ -108,6 +109,11 @@ Write it to `$SCRATCH/triage.md`, in French, about 15 lines:
 
 Vérifié : CI <état> sur <sha court>, [<texte cité>](<lien>) <conforme ou non>, [page actuelle](<url>).
 ````
+
+A point that must be fixed before merging (a CHANGELOG dated on the
+wrong day, a debug line left in, a missing migration) ends with
+« **à corriger avant merge** »: it withdraws the « Approuver et
+merger » option (step 5).
 
 A pull request labelled `auto-mergeable:*` merges without the user:
 say it in the first line (« Auto-mergeable : se mergera sans toi si la
@@ -134,9 +140,15 @@ navette post --key "review:<name>:pr-<number>" --type review \
   --title "[Demande de review] <owner>/<name>#<number> <title> · ~<temps>" \
   --status waiting --pr "<PR URL>" \
   --description "$(cat "$SCRATCH/triage.md")" \
-  --option "Approuver" --option "Lancer la review complète (manual-review-pr)" \
+  --option "Approuver et merger" --option "Approuver seulement" \
+  --option "Lancer la review complète (manual-review-pr)" \
   --option "Pas pour moi, archive"
 ```
+
+Leave « Approuver et merger » out when a point is « à corriger avant
+merge », when the pull request is a draft, and when it is labelled
+`auto-mergeable:*` (it merges by itself). Keep the options in this
+order: the inbox letters them A, B, C, D.
 
 The item belongs to the team that tracks the repository, the same as
 its other review items: when `navette post` lands it in the personal
@@ -153,7 +165,33 @@ Final message: the item URL that `navette post` printed, then the
 triage. Leave the session open: the user may click an option or write
 here.
 
-- « Approuver » is the user's word to approve on GitHub:
+Before approving, check that the head is still the triaged one
+(`gh pr view <PR> --json headRefOid`). If it moved, approve nothing:
+triage the new commits (step 1, delta since the triaged head), repost
+the item `waiting` with the same options and say so in its first line.
+
+- « Approuver et merger » is the user's word to approve and merge:
+  1. `gh pr review <PR> --approve`;
+  2. `gh pr checks <PR>` exits 0 (every check passed or skipped; 8
+     means pending, 1 failing, except « no checks reported » on a
+     repository without CI, which counts as green);
+  3. `gh pr view <PR> --json mergeStateStatus` is `CLEAN`: it reads
+     `BLOCKED` before the approval where one is required and `UNKNOWN`
+     while GitHub computes it, so read it again every 10 s for up to a
+     minute;
+  4. merge with the method of the repository, read on its last merged
+     pull requests: `gh pr list --state merged --limit 5 --json
+     mergeCommit`, then `gh api repos/<o>/<n>/commits/<sha> --jq
+     '.parents | length'`: 2 parents is `--merge`; 1 is `--squash`
+     when the subjects end with `(#<n>)`, else `--rebase`.
+     `gh pr merge <PR> --<method> --match-head-commit <triaged headRefOid>`.
+
+  Merged: archive the item (« Approuvée et mergée le … (<sha court>) »)
+  and end the session. Any step failing after the approval: no merge,
+  the item stays `waiting`, its description starts with « Approuvée,
+  pas mergée : <raison> » (checks failing or pending, merge state,
+  error of `gh pr merge`) and it offers « Merger » to retry.
+- « Approuver seulement » is the user's word to approve on GitHub:
   `gh pr review <PR> --approve`, then archive the item and end the
   session (below). Nothing else is posted.
 - « Lancer la review complète » is the user's word to run
