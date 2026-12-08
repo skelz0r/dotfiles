@@ -908,6 +908,10 @@ def command_publish(args):
         state["note"] = args.note
     base = resolve_base(args, pull)
     result = coverage(state, base)
+    risk = state.get("risk")
+    if result["covered"] and risk is not None and risk.get("digest") != result["digest"]:
+        raise Failure(f"merge risk assessed on {short(risk['head'])}, before the pass covering {short(head)}: "
+                      "run `agentic-review risk` again after the last triage")
     status = review_status(state, result)
     description = status_description(state, result)
     comment = find_comment(pull, login)

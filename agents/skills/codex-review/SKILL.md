@@ -283,7 +283,8 @@ Record as you go, never reconstruct afterwards:
 
 The comment opens on a merge risk for the human reviewer, then the gaps of each category, and
 nothing for a category without one. After the last triage, record the gaps in one call, which
-replaces the previous ones (no option: assessed, no gap):
+replaces the previous ones (no option: assessed, no gap); `publish` refuses a covered head whose
+risk was assessed on another diff:
 
 ```bash
 ~/.claude/skills/codex-review/scripts/agentic-review risk \

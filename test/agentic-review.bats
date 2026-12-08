@@ -387,6 +387,24 @@ review_branch() {
   assert_contains "$(cat "$STUB_DIR/comment.md")" "before the last changes"
 }
 
+@test "a head covered by a pass after the merge risk was assessed is not published until it is assessed again" {
+  agentic_review start --reviewer Codex --scope "whole branch" > /dev/null
+  agentic_review risk > /dev/null
+  sed -i.bak 's/^6$/six/' a.txt && rm a.txt.bak
+  git commit -qam "fixup! Spell five"
+  agentic_review start --reviewer Codex --effort medium --scope "fixes of Codex 1" > /dev/null
+
+  run agentic_review publish
+  assert_equal "$status" 2
+  assert_contains "$output" "run \`agentic-review risk\` again"
+  assert_equal "$(write_calls)" ""
+
+  agentic_review risk > /dev/null
+  run agentic_review publish
+  assert_equal "$status" 0
+  assert_not_contains "$(cat "$STUB_DIR/comment.md")" "before the last changes"
+}
+
 @test "a one-way door waits for a human before an agent merges" {
   agentic_review start --reviewer Codex --scope "whole branch" > /dev/null
   agentic_review risk --rollback-cost "drops the column holding five" > /dev/null
