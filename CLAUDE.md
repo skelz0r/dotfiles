@@ -6,7 +6,8 @@
 - Preview install: `./install.sh --dry-run`
 - Health check: `dotfiles-health`
 - Compare with local: `dotfiles-diff`
-- Tests: `dotfiles-test` (or `dotfiles-test lint|smoke|tests`)
+- Tests of a diff: `dotfiles-test --changed origin/master`
+- All tests: `dotfiles-test` (or `dotfiles-test lint|smoke|tests`)
 - Sync to new machine: `migration --local user@host`
 
 ## Code Style
@@ -52,7 +53,10 @@
 ## Testing Changes
 
 Before committing:
-1. Run `dotfiles-test` (lint, smoke, behaviour tests)
+1. Run `dotfiles-test --changed origin/master`: only the lint, smoke
+   and behaviour tests the diff touches, everything when in doubt; the
+   full suite (`ci-slot run -w 6 -n dotfiles-test --timeout 15m --
+   dotfiles-test`) runs in the CI each night
 2. Open new terminal to test zsh config
 3. Run `dotfiles-health` to verify dependencies
 4. Run `dotfiles-diff` to review changes
@@ -65,7 +69,8 @@ ci-watch and ci-dispatch,
 block-secrets, block-hook-bypass and block-plan-only hooks, global
 git hooks, herdr-dispatch queue and new tabs,
 cve-watch outbound requests, memory and version commands, meeting-watch renames and
-what it lists, rubocop-ratchet quotas and
-the opt-in of the global RuboCop cops);
+what it lists, rubocop-ratchet quotas,
+the opt-in of the global RuboCop cops, dotfiles-test's selection of
+the tests of a diff);
 the other scripts are covered by lint and `--help` smoke tests. Tests
 go through the CLI boundary with a sandboxed HOME and stubbed external commands (see test/helpers.bash).

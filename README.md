@@ -180,6 +180,7 @@ Checks: git, zsh, nvim, tmux, rbenv, pyenv, nvm, symlinks, SSH, GPG
 
 ```sh
 dotfiles-test          # lint + smoke + behaviour tests
+dotfiles-test --changed origin/master  # only what the diff touches
 dotfiles-test lint     # shell conventions and shellcheck
 dotfiles-test smoke    # --help, zsh/vim startup, statusline, install dry run
 dotfiles-test tests    # install.sh, migration, upload-assets, gh-media-log, tidy-commits, herdr-dispatch...
@@ -187,7 +188,8 @@ dotfiles-test tests    # install.sh, migration, upload-assets, gh-media-log, tid
 
 Needs `bats-core` and `shellcheck` (in the Brewfile). Tests run in a
 sandbox (temporary HOME, stubbed ssh/rsync/sudo) and never touch the
-machine nor the repository. The same command runs in GitHub Actions.
+machine nor the repository. GitHub Actions runs `--changed` against
+the pushed or pull request base, and the full suite each night.
 
 ## Directory Structure
 

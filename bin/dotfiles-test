@@ -25,10 +25,22 @@ REPO_ROOT="$(dotfiles_checkout_of_cwd || echo "$INSTALLED_ROOT")"
 usage() {
   cat << EOF
 Usage: $(basename "$0") [OPTIONS] [SUITE...]
+       $(basename "$0") [OPTIONS] --changed BASE [--plan]
 
 Run the test suites of the dotfiles repository. Without a suite, run
 them all. Tests the dotfiles checkout (or worktree) of the current
 directory, else the one this script belongs to.
+
+With --changed BASE, run only what the files changed since the merge
+base of BASE and HEAD touch, uncommitted and untracked files included:
+the lint and --help of a changed bin, the bats that name a changed
+path, the zsh, vim or statusline smoke test of their files. Shared test
+tooling (test/helpers.bash, test/lint.sh, bin/lib, dotfiles-test,
+.github), a deleted file, a path no rule knows, or a BASE that is
+empty, all zeros or absent run everything. Docs alone (*.md, skills
+without scripts) run nothing. Agents run it before committing:
+
+  dotfiles-test --changed origin/master
 
 Suites:
   lint      shell conventions and shellcheck (test/lint.sh)
@@ -36,11 +48,14 @@ Suites:
   tests     behaviour tests: install.sh, migration, upload-assets prepare,
             gh-media-log, tidy-commits, agentic-review, block-secrets,
             block-hook-bypass, block-plan-only, git-hooks, herdr-dispatch,
-            cve-watch, meeting-watch, ci-watch, ci-slot, rubocop-ratchet and the
+            cve-watch, meeting-watch, ci-watch, ci-slot, rubocop-ratchet,
+            the selection of dotfiles-test --changed and the
             opt-in of the global
             RuboCop cops; specs of the cops (rspec)
 
 Options:
+  --changed BASE  Run only the tests of the files changed since BASE
+  --plan          With --changed, print what would run and why, then exit
   -v, --verbose   Show the output of every bats test, not only failures
   -j, --jobs N    Run N bats tests at once (default: CPU count, or
                   DOTFILES_TEST_JOBS; 1 without GNU parallel)
@@ -62,6 +77,9 @@ section() { echo -e "\n${BLUE}==> $*${NC}"; }
 VERBOSE=false
 JOBS="${DOTFILES_TEST_JOBS:-}"
 SUITES=()
+CHANGED=false
+CHANGED_BASE=""
+PLAN_ONLY=false
 
 while [[ $# -gt 0 ]]; do
   case $1 in
@@ -70,14 +88,198 @@ while [[ $# -gt 0 ]]; do
       [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || { error "--jobs needs a positive number"; exit 1; }
       JOBS="$2"; shift 2 ;;
     -h|--help) usage ;;
+    --changed)
+      [[ $# -ge 2 ]] || { error "--changed needs a base (a commit, a branch, or an empty string)"; exit 1; }
+      CHANGED=true; CHANGED_BASE="$2"; shift 2 ;;
+    --plan) PLAN_ONLY=true; shift ;;
     lint|smoke|tests) SUITES+=("$1"); shift ;;
     *) error "Unknown suite or option: $1 (use --help)"; exit 1 ;;
   esac
 done
 
-[[ "${#SUITES[@]}" -gt 0 ]] || SUITES=(lint smoke tests)
+if $CHANGED && [[ "${#SUITES[@]}" -gt 0 ]]; then
+  error "--changed picks the suites itself: drop ${SUITES[*]}"
+  exit 1
+fi
+if $PLAN_ONLY && ! $CHANGED; then
+  error "--plan goes with --changed BASE"
+  exit 1
+fi
 
 cd "$REPO_ROOT"
+
+FULL_REASON=""
+LINT_FILES=""
+HELP_BINS=""
+HELP_OTHERS=false
+BATS_FILES=""
+RUN_PYTHON=false
+RUN_RSPEC=false
+PICKED=()
+VERDICT=""
+REPORT=()
+
+pick_lint() { LINT_FILES+="$1"$'\n'; }
+pick_help_bin() { HELP_BINS+="$1"$'\n'; PICKED+=("--help"); }
+pick_help_others() { HELP_OTHERS=true; PICKED+=("--help of install.sh, symlink.sh, git-hooks"); }
+pick_python() { RUN_PYTHON=true; PICKED+=("python tests"); }
+pick_rspec() { RUN_RSPEC=true; PICKED+=("rubocop specs"); }
+
+pick_bats() {
+  local file
+  for file in "$@"; do
+    [[ -f "$file" ]] || continue
+    BATS_FILES+="$file"$'\n'
+    PICKED+=("$file")
+  done
+}
+
+pick_bats_naming() {
+  local path="$1" file
+  for file in test/*.bats test/smoke/*.bats; do
+    [[ -f "$file" ]] && grep -qF -- "REPO_ROOT/$path" "$file" && pick_bats "$file"
+  done
+  return 0
+}
+
+unique_lines() {
+  printf '%s' "$1" | sed '/^$/d' | sort -u
+}
+
+joined() {
+  unique_lines "$1" | paste -sd ' ' -
+}
+
+pick_for_path() {
+  local path="$1" name
+  case "$path" in
+    test/helpers.bash|test/lint.sh|bin/dotfiles-test|bin/lib/*|.github/*)
+      VERDICT="full:shared test or CI tooling" ;;
+    test/fixtures/herdr-dispatch/*)
+      pick_bats test/ci-watch.bats test/review-watch.bats test/herdr-dispatch.bats ;;
+    test/*.bats)
+      pick_bats "$path" ;;
+    test/*_test.py)
+      pick_python ;;
+    test/rubocop/*)
+      pick_rspec ;;
+    bin/*)
+      name="${path#bin/}"
+      pick_help_bin "$name"
+      pick_bats "test/$name.bats"
+      pick_bats_naming "$path"
+      if [[ "$name" == herdr-dispatch ]]; then
+        pick_bats test/ci-watch.bats test/review-watch.bats
+      fi
+      ;;
+    install.sh|symlink.sh)
+      pick_help_others
+      pick_bats test/install.bats test/smoke/install-dry-run.bats ;;
+    git-hooks/*)
+      pick_help_others
+      pick_bats test/git-hooks.bats ;;
+    zshrc|zprofile|zshenv|zlogin|aliases|zsh/*)
+      pick_bats test/smoke/zsh.bats
+      pick_bats_naming "$path" ;;
+    vimrc|vimrc.bundles|vim/*)
+      pick_bats test/smoke/vim.bats
+      pick_bats_naming "$path" ;;
+    claude/statusline-command.sh)
+      pick_bats test/smoke/statusline.bats ;;
+    claude/hooks/*)
+      pick_bats_naming "$path" ;;
+    config/rubocop/*)
+      pick_rspec
+      pick_bats test/rubocop-cops.bats ;;
+    agents/skills/tidy-commits/*)
+      pick_python
+      pick_bats test/install.bats ;;
+    agents/*/scripts/*)
+      pick_bats_naming "$path" ;;
+    *.md|agents/*|claude/commands/*)
+      pick_bats_naming "$path"
+      [[ "${#PICKED[@]}" -gt 0 ]] || VERDICT="none" ;;
+    *)
+      VERDICT="full:no rule for this path" ;;
+  esac
+}
+
+changed_files() {
+  local merge_base="$1"
+  {
+    git diff --name-only --no-renames "$merge_base"
+    git ls-files --others --exclude-standard
+  } | sort -u
+}
+
+plan_changed() {
+  local merge_base path verdict
+  if [[ -z "$CHANGED_BASE" || "$CHANGED_BASE" =~ ^0+$ ]]; then
+    FULL_REASON="no base given (first push, schedule or force push)"
+    return
+  fi
+  if ! git cat-file -e "$CHANGED_BASE^{commit}" 2> /dev/null; then
+    FULL_REASON="base $CHANGED_BASE is not a commit of this checkout"
+    return
+  fi
+  if ! merge_base="$(git merge-base "$CHANGED_BASE" HEAD 2> /dev/null)"; then
+    FULL_REASON="no merge base between $CHANGED_BASE and HEAD"
+    return
+  fi
+  echo "Changes since $CHANGED_BASE (merge base ${merge_base:0:12}):"
+  while IFS= read -r path; do
+    [[ -n "$path" ]] || continue
+    PICKED=()
+    VERDICT=""
+    pick_for_path "$path"
+    verdict="$VERDICT"
+    if [[ "$verdict" == full:* ]]; then
+      REPORT+=("  $path: everything (${verdict#full:})")
+      FULL_REASON="${FULL_REASON:-$path: ${verdict#full:}}"
+    elif [[ "$verdict" == none ]]; then
+      REPORT+=("  $path: no test")
+    elif [[ ! -e "$path" ]]; then
+      REPORT+=("  $path: everything (deleted or renamed)")
+      FULL_REASON="${FULL_REASON:-$path: deleted or renamed}"
+    else
+      pick_lint "$path"
+      PICKED=("lint" ${PICKED[@]+"${PICKED[@]}"})
+      REPORT+=("  $path: $(printf '%s\n' "${PICKED[@]}" | awk '!seen[$0]++' | paste -sd ',' - | sed 's/,/, /g')")
+    fi
+  done < <(changed_files "$merge_base")
+  [[ "${#REPORT[@]}" -gt 0 ]] || REPORT+=("  (no changed file)")
+  printf '%s\n' "${REPORT[@]}"
+}
+
+print_selection() {
+  if [[ -n "$FULL_REASON" ]]; then
+    echo "Full run: $FULL_REASON"
+    return
+  fi
+  if [[ -z "$LINT_FILES$BATS_FILES" ]] && ! $RUN_PYTHON && ! $RUN_RSPEC; then
+    echo "Nothing to test: no changed file has a test"
+    return
+  fi
+  [[ -z "$LINT_FILES" ]] || echo "Run lint: $(joined "$LINT_FILES")"
+  [[ -z "$HELP_BINS" ]] || echo "Run --help: $(joined "$HELP_BINS")"
+  ! $HELP_OTHERS || echo "Run --help: install.sh, symlink.sh, git-hooks"
+  [[ -z "$BATS_FILES" ]] || echo "Run bats: $(joined "$BATS_FILES")"
+  ! $RUN_PYTHON || echo "Run python tests"
+  ! $RUN_RSPEC || echo "Run rubocop specs"
+}
+
+if $CHANGED; then
+  plan_changed
+  print_selection
+  $PLAN_ONLY && exit 0
+  if [[ -z "$FULL_REASON" && -z "$LINT_FILES$BATS_FILES" ]] && ! $RUN_PYTHON && ! $RUN_RSPEC; then
+    exit 0
+  fi
+  [[ -z "$FULL_REASON" ]] || CHANGED=false
+fi
+
+$CHANGED || [[ "${#SUITES[@]}" -gt 0 ]] || SUITES=(lint smoke tests)
+
 log "Testing $REPO_ROOT"
 
 require() {
@@ -146,7 +348,39 @@ run_rubocop_cop_specs() {
   fi
 }
 
-for suite in "${SUITES[@]}"; do
+run_selected() {
+  local help_bins file lint_files=() bats_files=()
+  while IFS= read -r file; do
+    [[ -n "$file" ]] && lint_files+=("$file")
+  done < <(unique_lines "$LINT_FILES")
+  if [[ "${#lint_files[@]}" -gt 0 ]]; then
+    section "lint of ${lint_files[*]}"
+    if test/lint.sh "${lint_files[@]}"; then
+      success "lint"
+    else
+      FAILED+=("lint")
+    fi
+  fi
+  while IFS= read -r file; do
+    [[ -n "$file" ]] && bats_files+=("$file")
+  done < <(unique_lines "$BATS_FILES")
+  help_bins="$(joined "$HELP_BINS")"
+  if [[ " ${bats_files[*]-} " != *" test/smoke/help.bats "* ]]; then
+    if $HELP_OTHERS; then
+      DOTFILES_TEST_HELP_BINS="$help_bins" run_bats "--help" test/smoke/help.bats
+    elif [[ -n "$help_bins" ]]; then
+      DOTFILES_TEST_HELP_BINS="$help_bins" run_bats "--help of $help_bins" \
+        --filter "every script of bin/" test/smoke/help.bats
+    fi
+  fi
+  [[ "${#bats_files[@]}" -eq 0 ]] || run_bats "bats: ${bats_files[*]}" "${bats_files[@]}"
+  ! $RUN_PYTHON || run_python_tests
+  ! $RUN_RSPEC || run_rubocop_cop_specs
+}
+
+$CHANGED && run_selected
+
+for suite in ${SUITES[@]+"${SUITES[@]}"}; do
   case $suite in
     lint)
       section "lint"
@@ -172,4 +406,8 @@ if [[ "${#FAILED[@]}" -gt 0 ]]; then
   error "Failed: ${FAILED[*]}"
   exit 1
 fi
-success "All suites passed: ${SUITES[*]}"
+if $CHANGED; then
+  success "All selected tests passed"
+else
+  success "All suites passed: ${SUITES[*]}"
+fi
