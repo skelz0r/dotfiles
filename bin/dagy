@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+#
+# dagy - Run agy without permission prompts
+#
+
+set -euo pipefail
+
+usage() {
+  cat << USAGE
+Usage: $(basename "$0") [AGY_ARGS...]
+
+Run agy with --dangerously-skip-permissions, forwarding every
+argument.
+
+Options:
+  -h, --help  Show this help message
+USAGE
+}
+
+for arg in "$@"; do
+  case "$arg" in
+    -h | --help)
+      usage
+      exit 0
+      ;;
+  esac
+done
+
+exec agy --dangerously-skip-permissions "$@"
