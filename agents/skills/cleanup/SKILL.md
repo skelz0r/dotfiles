@@ -163,8 +163,19 @@ PR's media and of the tab.
    ```bash
    KEY="worktree:$(basename "$PRIMARY_ROOT"):$(basename <worktree path>)"
    navette post --key "$KEY" --type cleanup --title "<PR title>" \
-     --description "<what was removed, PR merged>" --link <PR url> --status unread
+     --description "<what was removed, PR merged>" \
+     --link "pr|PR #<n>|<PR url>" --status unread
    ```
+
+   Every checkable fact the description states carries a link, never a
+   bare claim: the PR, and when the work landed without one (pushed
+   straight to the default branch) its commits
+   (`--link "link|Commits|https://github.com/<owner>/<repo>/compare/<a>...<b>"`)
+   and the CI run announced green (`--link "chart|CI verte|<run URL>"`).
+   What is left to do is a ticket link or, with `--status waiting`, an
+   `--option`, not a closing sentence. `navette post` warns on a
+   cleanup without any link (`result_without_link`) and on a URL of
+   the description missing from the links (`url_not_in_links`).
 
    `unread` (« À lire »), never `done` nor `info`: `done` archives the
    item, hidden by the inbox's default view, so a worktree that ran
