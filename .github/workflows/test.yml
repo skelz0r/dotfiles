@@ -4,6 +4,8 @@ on:
   push:
     branches: [master]
   pull_request:
+  schedule:
+    - cron: "17 3 * * *"
 
 jobs:
   dotfiles-test:
@@ -12,16 +14,30 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
       DOTFILES_TEST_JOBS: 6
+      CHANGED_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'push' && github.event.before || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
+          fetch-depth: 0
+      - name: Select the tests of the diff
+        id: plan
+        run: |
+          bin/dotfiles-test --changed "$CHANGED_BASE" --plan | tee "$RUNNER_TEMP/plan.txt"
+          if grep -q '^Nothing to test' "$RUNNER_TEMP/plan.txt"; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: ruby/setup-ruby@v1
+        if: steps.plan.outputs.run == 'true'
         with:
           ruby-version: "3.4"
       - name: Install test tooling
+        if: steps.plan.outputs.run == 'true'
         run: |
           brew install bash bats-core shellcheck neovim parallel
           gem install --no-document rubocop rspec
-      - name: Run lint, smoke and behaviour suites
-        run: bin/dotfiles-test
+      - name: Run the selected tests
+        if: steps.plan.outputs.run == 'true'
+        run: bin/dotfiles-test --changed "$CHANGED_BASE"
