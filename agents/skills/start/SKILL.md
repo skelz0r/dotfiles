@@ -210,6 +210,7 @@ inside the other inherits its variable, so herdr is checked first):
 
    ```bash
    KEY="worktree:$(basename "$PRIMARY_ROOT"):$(basename "<worktree path>")"
+   [[ $KEY == worktree:*:* ]] || { echo "bad key: $KEY"; exit 1; }
    env -u CLAUDE_CODE_BRIDGE_SESSION_ID -u HERDR_PANE_ID \
      navette post --key "$KEY" --type <feature|bugfix|…> --title "<topic>" \
      --description "<one or two lines of the brief>" --status info
@@ -220,7 +221,12 @@ inside the other inherits its variable, so herdr is checked first):
 
    Write the key into the brief before launching (step 3): it only
    depends on the worktree name, so derive it from the name the setup
-   script will produce, and check it against the real path here.
+   script will produce, and check it against the real path here. Build
+   it with the command above, braces or `$(…)` around every variable,
+   and `grep -F` the brief for it before launching: in zsh an unbraced
+   `"worktree:$repo:cve-…"` drops `:c` (a history modifier), the
+   session then posts under another key and the item of this step
+   stays « en cours » forever, out of `/cleanup`'s reach.
 
 ## Plan mode
 
