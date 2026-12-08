@@ -9,14 +9,25 @@ setup() {
   [[ -z "$node" ]] || export PATH="$PATH:$(dirname "$node")"
 }
 
+selected_bin_scripts() {
+  local name
+  if [[ -z "${DOTFILES_TEST_HELP_BINS+set}" ]]; then
+    printf '%s\n' "$REPO_ROOT"/bin/*
+    return
+  fi
+  for name in $DOTFILES_TEST_HELP_BINS; do
+    echo "$REPO_ROOT/bin/$name"
+  done
+}
+
 @test "every script of bin/ exits 0 on --help" {
-  local failures=""
-  for script in "$REPO_ROOT"/bin/*; do
+  local failures="" script
+  while IFS= read -r script; do
     [[ -f "$script" && -x "$script" ]] || continue
     if ! "$script" --help > /dev/null 2>&1; then
       failures+="$(basename "$script") "
     fi
-  done
+  done < <(selected_bin_scripts)
   assert_equal "$failures" ""
 }
 
