@@ -89,7 +89,10 @@ cannot see.
 - Internal tooling (skills, commands, CLAUDE.md, agent config, personal
   dotfiles scripts), never code shipped to clients: once verified it
   works, rebase on the default branch and push directly, without PR nor
-  review, if the `pre-push` accepts it; refused: open a PR
+  review, if the `pre-push` accepts it; refused: open a PR. Its navette
+  item then links what replaces the PR: the commits
+  (`link|Commits|…/compare/<a>...<b>`) and the CI run watched green
+  (`chart|CI verte|<run URL>`), never a bare SHA or « CI verte »
 - PR description written for the human reviewer first: a TL;DR on top,
   readable in 90 seconds, at most ~1,500 characters
 - Single-commit PR: the commit message is the TL;DR, verbatim
