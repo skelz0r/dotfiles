@@ -342,7 +342,7 @@ start_watchdog() {
       sleep 1
     done
     touch "$TIMED_OUT_MARKER"
-    kill_command_tree "$owner" "$BASHPID"
+    kill_command_tree "$owner" "${BASHPID:-$(exec sh -c 'echo "$PPID"')}"
   ) < /dev/null > /dev/null 2>&1 &
   WATCHDOG=$!
 }

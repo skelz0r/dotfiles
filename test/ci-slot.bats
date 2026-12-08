@@ -252,6 +252,7 @@ hold_light() {
   export CI_SLOT_KILL_GRACE_SECONDS=1
   hold a 2
   wait_for "$WORK/a.started"
+  local started="$SECONDS"
   "$SLOT" run -w 8 -n hung-unit-tests -t 3 -- bash -c "sleep 60 & echo \$! > $WORK/grandchild; wait" 2> "$WORK/hung.err" &
   local hung=$!
   wait_for "$WORK/grandchild"
@@ -260,6 +261,7 @@ hold_light() {
   local status=0
   wait "$hung" || status=$?
   [ "$status" -eq 124 ]
+  [ "$((SECONDS - started))" -lt 30 ]
   grep -q "hung-unit-tests timed out after 3s" "$WORK/hung.err"
   ! kill -0 "$(cat "$WORK/grandchild")" 2> /dev/null
   wait_for "$WORK/b.started"
