@@ -18,11 +18,13 @@ FAILURES=0
 
 usage() {
   cat << EOF
-Usage: $(basename "$0") [OPTIONS]
+Usage: $(basename "$0") [OPTIONS] [FILE...]
 
 Check every script of the repository against the shell conventions:
 bash shebang, strict mode, --help, final newline, no trailing
-whitespace, and shellcheck at warning level.
+whitespace, and shellcheck at warning level. With FILE arguments
+(paths relative to the repository root), check only those files,
+each against the rules of its kind.
 
 Options:
   -h, --help    Show this help message
@@ -32,7 +34,18 @@ EOF
 
 [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]] && usage
 
+ONLY=("$@")
+
 cd "$REPO_ROOT"
+
+selected() {
+  local file="$1" only
+  [[ "${#ONLY[@]}" -eq 0 ]] && return 0
+  for only in "${ONLY[@]}"; do
+    [[ "$only" == "$file" ]] && return 0
+  done
+  return 1
+}
 
 fail() { echo -e "${RED}✗${NC} $*"; FAILURES=$((FAILURES + 1)); }
 ok() { echo -e "${GREEN}✓${NC} $*"; }
@@ -77,20 +90,20 @@ is_library() {
 cli_scripts() {
   local file
   for file in bin/* install.sh symlink.sh test/lint.sh git-hooks/dispatch; do
-    [[ -f "$file" ]] && echo "$file"
+    [[ -f "$file" ]] && selected "$file" && echo "$file"
   done
 }
 
 skill_scripts() {
   local file
   for file in agents/skills/*/scripts/*.sh claude/statusline-command.sh claude/hooks/*.sh; do
-    [[ -f "$file" ]] && ! is_library "$file" && echo "$file"
+    [[ -f "$file" ]] && ! is_library "$file" && selected "$file" && echo "$file"
   done
 }
 
 text_files() {
   git ls-files -z | while IFS= read -r -d '' file; do
-    [[ -f "$file" && ! -L "$file" ]] || continue
+    [[ -f "$file" && ! -L "$file" ]] && selected "$file" || continue
     grep -Iq . "$file" 2>/dev/null && echo "$file"
   done
 }
@@ -134,18 +147,18 @@ while IFS= read -r file; do SKILL+=("$file"); done < <(skill_scripts)
 TEXT=()
 while IFS= read -r file; do TEXT+=("$file"); done < <(text_files)
 
-for file in "${CLI[@]}"; do
+for file in ${CLI[@]+"${CLI[@]}"}; do
   check_shebang "$file"
   check_strict_mode "$file"
   check_help "$file"
 done
 
-for file in "${SKILL[@]}"; do
+for file in ${SKILL[@]+"${SKILL[@]}"}; do
   check_shebang "$file"
   check_strict_mode "$file"
 done
 
-for file in "${TEXT[@]}"; do
+for file in ${TEXT[@]+"${TEXT[@]}"}; do
   check_final_newline "$file"
   check_trailing_whitespace "$file"
 done
@@ -157,11 +170,14 @@ echo "shellcheck"
 echo "=========="
 
 SHELLCHECK_FILES=()
-for file in "${CLI[@]}" "${SKILL[@]}" "${LIBRARIES[@]}" test/helpers.bash; do
+for file in ${CLI[@]+"${CLI[@]}"} ${SKILL[@]+"${SKILL[@]}"} "${LIBRARIES[@]}" test/helpers.bash; do
+  selected "$file" || continue
   exempt "$file" shellcheck || SHELLCHECK_FILES+=("$file")
 done
 
-if command -v shellcheck > /dev/null; then
+if [[ "${#SHELLCHECK_FILES[@]}" -eq 0 ]]; then
+  ok "no shell file to check"
+elif command -v shellcheck > /dev/null; then
   if shellcheck --severity=warning --shell=bash "${SHELLCHECK_FILES[@]}"; then
     ok "${#SHELLCHECK_FILES[@]} files clean at warning level"
   else
