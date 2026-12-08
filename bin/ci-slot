@@ -402,12 +402,13 @@ read_children_cpu_millis() {
 }
 
 observed_key() {
-  local common worktree project step="$NAME"
+  local common worktree worktree_name project step="$NAME"
   common="$(git rev-parse --path-format=absolute --git-common-dir 2> /dev/null || true)"
   worktree="$(git rev-parse --show-toplevel 2> /dev/null || true)"
   if [[ -n "$common" && -n "$worktree" ]]; then
     project="${common%/.git}"
-    [[ "$worktree" == "$project" ]] || step="${step//"${worktree##*/}"/}"
+    worktree_name="${worktree##*/}"
+    [[ "$worktree" == "$project" ]] || step="${step//"$worktree_name"/}"
   else
     project="$PWD"
   fi
