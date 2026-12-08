@@ -19,7 +19,7 @@ projects, teams); stop and say so when it is missing. Every
 `meeting-watch` command below runs with `MEETING_WATCH_DIR=<directory
 of the file>` in front, the directory of the paths listed at the end.
 
-Confidentiality, everywhere (gist, item, briefs, drafts, messages):
+Confidentiality, everywhere (summary, item, briefs, drafts, messages):
 nothing personal about a third party (workload, health, situation,
 remarks on a colleague), no finances (revenue, salaries, cash,
 negotiated prices), no internal politics. When in doubt, leave it out.
@@ -49,8 +49,8 @@ the meeting file.
    duration, 3 to 5 lines of summary, decisions, the user's actions,
    open questions, file name. The recorder's notes are corrected by
    the glossary and the transcript (mangled names, guessed
-   attributions). Publish it as a secret gist:
-   `gh gist create --desc "<title>" <file>`, never `--public`.
+   attributions). It becomes the `resume` document of the meeting
+   item at step 7, never a gist.
 4. Actions kept, and only those: the user's commitments ("You" in the
    transcript), what is asked of the user, decisions touching a
    repository of the table. Each one confirmed in its passage of the
@@ -91,9 +91,12 @@ the meeting file.
    env -u CLAUDE_CODE_BRIDGE_SESSION_ID -u HERDR_PANE_ID \
      navette post --key "meeting:<context>:<new name without .md>" \
      --type meeting --title "Réunion <DD/MM> : <readable subject>" \
-     --link "doc|Résumé|<gist URL>" --status unread \
+     --doc resume=<summary file> --status unread \
      --description "$(cat <item file>)"
    ```
+
+   `--doc` takes the title from the summary's first heading and
+   rewrites the document in place on a `resummary`.
 
    Short description, in the user's language, conclusions first: the
    summary in 2 lines, the new file name, then one line per action
