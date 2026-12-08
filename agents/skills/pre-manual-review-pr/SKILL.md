@@ -1,6 +1,6 @@
 ---
 name: pre-manual-review-pr
-description: First triage of a GitHub pull request on which the user's review is requested, to see whether it will be long before starting it — what the PR does in plain words, its size, risk and review time recorded as a navette review estimate, a format scaled to the size (three lines for a small one, 2 to 4 points to look at with the real diff hunks for a medium one, a deep pass ending in named decisions, a before/after table and the commits to read for a large or risky one), read-only proofs (CI, cited texts, current page), then visual proofs recorded on the item (the author's own screenshots and videos copied from the PR, or before/after captures generated in a throwaway worktree when the diff changes a rendering and the PR has no media) — written to a navette inbox item that waits for the user, with Approuver et merger / Approuver seulement / archive options, or options drawn from the decisions on a large one. Nothing is posted on GitHub until the user clicks, and the user's checkout is never touched. Use when the review-watch ags job opens a tab on a review request, when the user says "regarde si cette review sera longue", "trie cette PR avant que je la relise", "pre-review", "combien de temps pour relire X", or passes a pull request URL (or owner/name#12) asking how big a review it is. The review itself is the manual-review-pr skill.
+description: First triage of a GitHub pull request on which the user's review is requested, to see whether it will be long before starting it — what the PR does in plain words, its size, risk and review time recorded as a navette review estimate, a format scaled to the size (three lines for a small one, 2 to 4 points to look at with the real diff hunks for a medium one, a deep pass ending in named decisions, the flow it changes and its lines per file drawn in the description, a before/after table and the commits to read for a large or risky one), read-only proofs (CI, cited texts, current page), then visual proofs recorded on the item (the author's own screenshots and videos copied from the PR, or before/after captures generated in a throwaway worktree when the diff changes a rendering and the PR has no media) — written to a navette inbox item that waits for the user, with Approuver et merger / Approuver seulement / archive options, or options drawn from the decisions on a large one. Nothing is posted on GitHub until the user clicks, and the user's checkout is never touched. Use when the review-watch ags job opens a tab on a review request, when the user says "regarde si cette review sera longue", "trie cette PR avant que je la relise", "pre-review", "combien de temps pour relire X", or passes a pull request URL (or owner/name#12) asking how big a review it is. The review itself is the manual-review-pr skill.
 ---
 
 # Pre manual review
@@ -172,6 +172,18 @@ Vérifié : CI <état> sur <sha court>, [<texte cité>](<lien>) <conforme ou non
 2. **À trancher** · **D2 · …**
 3. **Accepté par l'auteur** · **D3 · …**
 
+## Le flux
+
+```flow
+<id> [new]: <étape ajoutée> | <ce qu'elle fait>
+<id>: <étape existante>
+<id> -> <id> : <condition>
+```
+
+```chart
+<fichier> +<a> -<d>
+```
+
 ## Ce qui change
 
 | Cas | Avant | Après |
@@ -197,10 +209,18 @@ Vérifié : CI <état> sur <sha court>, <passe Codex faite ou non>.
 - « Avant » is read on the base branch (`gh api
   repos/<o>/<n>/contents/<path>?ref=<merge base>`), never inferred from
   the diff alone.
-- A flow or a chart helps on `XL`: build a review guide with
-  `pr-review-guide` (Flows tab, overview charts) and link it with
-  `--link "page|Guide de revue|<url>"`; the description does not take
-  images.
+- « Le flux » draws, in the description itself, the journey or the
+  system flow the PR changes (tone `new` on added steps, `warn` or
+  `bad` on the failure paths the decisions are about) and a chart of
+  the hand-written lines per file or zone, read from `gh pr diff
+  --name-only` and `gh pr view --json files`, never estimated. The
+  syntax is the one of the `navette-inbox` skill (```` ```flow ````,
+  ```` ```chart ````); a line off it shows the block as plain code, so
+  keep to it and to a few steps. Drop the section when the PR changes
+  no flow and touches few files. A guide built with `pr-review-guide`
+  stays the place for what a description cannot hold (screens, every
+  node linked to the code): link it with
+  `--link "page|Guide de revue|<url>"`.
 
 A point that must be fixed before merging (a CHANGELOG dated on the
 wrong day, a debug line left in, a missing migration) ends with
