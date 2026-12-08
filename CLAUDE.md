@@ -64,7 +64,7 @@ pre-manual-review-pr media downloads,
 ci-watch and ci-dispatch,
 block-secrets, block-hook-bypass and block-plan-only hooks, global
 git hooks, herdr-dispatch queue and new tabs,
-cve-watch outbound requests and memory, meeting-watch renames and
+cve-watch outbound requests, memory and version commands, meeting-watch renames and
 what it lists, rubocop-ratchet quotas and
 the opt-in of the global RuboCop cops);
 the other scripts are covered by lint and `--help` smoke tests. Tests
