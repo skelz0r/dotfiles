@@ -1,6 +1,6 @@
 ---
 name: pre-manual-review-pr
-description: First triage of a GitHub pull request on which the user's review is requested, to see whether it will be long before starting it — what the PR does in plain words, its size and estimated review time, its risk when not low, 2 to 4 points to look at linked to the code with short diff snippets, read-only proofs (CI, cited texts, current page), then visual proofs recorded on the item (the author's own screenshots and videos copied from the PR, or before/after captures generated in a throwaway worktree when the diff changes a rendering and the PR has no media) — written to a navette inbox item that waits for the user, with Approuver et merger / Approuver seulement / review complète / archive options. Nothing is posted on GitHub until the user clicks, and the user's checkout is never touched. Use when the review-watch ags job opens a tab on a review request, when the user says "regarde si cette review sera longue", "trie cette PR avant que je la relise", "pre-review", "combien de temps pour relire X", or passes a pull request URL (or owner/name#12) asking how big a review it is. The review itself is the manual-review-pr skill.
+description: First triage of a GitHub pull request on which the user's review is requested, to see whether it will be long before starting it — what the PR does in plain words, its size, risk and review time recorded as a navette review estimate, a format scaled to the size (three lines for a small one, 2 to 4 points to look at with the real diff hunks for a medium one, a deep pass ending in named decisions, a before/after table and the commits to read for a large or risky one), read-only proofs (CI, cited texts, current page), then visual proofs recorded on the item (the author's own screenshots and videos copied from the PR, or before/after captures generated in a throwaway worktree when the diff changes a rendering and the PR has no media) — written to a navette inbox item that waits for the user, with Approuver et merger / Approuver seulement / archive options, or options drawn from the decisions on a large one. Nothing is posted on GitHub until the user clicks, and the user's checkout is never touched. Use when the review-watch ags job opens a tab on a review request, when the user says "regarde si cette review sera longue", "trie cette PR avant que je la relise", "pre-review", "combien de temps pour relire X", or passes a pull request URL (or owner/name#12) asking how big a review it is. The review itself is the manual-review-pr skill.
 ---
 
 # Pre manual review
@@ -72,17 +72,45 @@ copied as is): only the hand-written part counts for the size.
 Size, risk and time are the agent's reasoning, not what the user
 reads first: almost every request is a small doc or agent-rule PR, and
 an item titled « Review S/faible » with three justification bullets was
-judged incomprehensible. The item says first what the PR does, in plain
-words, then size and time in one sentence; the risk appears only when it
-is not `faible`, with its reason.
+judged incomprehensible. They go in a review estimate recorded on the
+item (step 5b), never in the title nor the description: the inbox shows
+it as a gauge and marks it stale once the head moves. Written in the
+title, nothing told the user that #488 had been force-pushed 9 minutes
+after its triage, the diff it quoted no longer existing. The
+description says what the PR does, in plain words; the risk appears
+only when it is not `faible`, with its reason.
+
+**The depth follows the size.** The same 15 lines for a +1/-1 and a
++400/-72 at high risk served neither: the small one was read in
+seconds, the large one needed decisions the triage did not give, and
+the « review complète » option offered instead was never clicked in
+40 requests. So three formats (step 3):
+
+- **Court**: `S` and risk `faible`. One sentence, the hunk, one line of
+  checks. No « À regarder » heading when there is a single point, none
+  when there is nothing to look at.
+- **Standard**: `M`, or `S` with a risk. The points to look at below.
+- **Analyse**: `L`, `XL` or risk `élevé`. The triage runs the deep pass
+  itself before writing: section 4 of `manual-review-pr` on the diff,
+  plus its Codex pass when its section 3 asks for one. It still posts
+  nothing on GitHub.
 
 Then 2 to 4 **points à regarder**: where the review will spend its time
 (a migration, a rule moved between layers, a missing test on a costly
 case, an unclear responsibility). Not a review: no verdict, no
 line-level nitpick. Each anchored point is a link the user clicks, not a
 bare `yml:40`: `[<file>:<line>](https://github.com/<o>/<n>/blob/<headRefOid>/<path>#L<line>)`,
-pinned on the head commit, followed when it helps by the few lines of
-the diff it is about, in a fenced `diff` block (at most ~5 lines).
+pinned on the head commit, followed when it helps by the real hunk it is
+about, so the inbox can render it like GitHub (file, line numbers,
+context):
+
+- copied from `gh pr diff`, starting with its `@@ -a,b +c,d @@` line and
+  keeping 2 or 3 lines of context around the change;
+- fenced as ```` ```diff <path> ````, the file path after the language;
+- at most ~15 lines: cut a longer hunk at its end, never at its start,
+  so the numbers of the `@@` line stay right;
+- never a hand-written excerpt: a `+` line without its `@@` header gives
+  the reader no file, no line and no context.
 
 ## 3. Read-only proofs
 
@@ -99,21 +127,80 @@ delay it.
 - A page the PR changes on a deployed site: link the current page as
   « avant » (production URL), so the user compares with the diff.
 
-Write it to `$SCRATCH/triage.md`, in French, about 15 lines:
+Write it to `$SCRATCH/triage.md`, in French, in the format of the
+triage.
+
+**Court**, 3 to 5 lines:
 
 ````markdown
-<author> <ce que fait la PR, une ou deux phrases>.
-<Nature : doc seule / code>, <n> fichier(s), +<a>/-<d>, ~<temps>.<Risque <moyen|élevé> : raison, seulement s'il n'est pas faible.>
+<author> <ce que fait la PR, une phrase>.
+```diff <chemin>
+@@ -a,b +c,d @@ <contexte>
+ <contexte>
+-<avant>
++<après>
+```
+<Le seul point à regarder, s'il y en a un.> Vérifié : CI <état> sur <sha court>.
+````
+
+**Standard**, about 15 lines:
+
+````markdown
+<author> <ce que fait la PR, une ou deux phrases>.<Risque <moyen|élevé> : raison, seulement s'il n'est pas faible.>
 
 À regarder :
 - [<fichier>:<ligne>](<lien blob pinné>) : <point>
-  ```diff
-  + <ligne concernée>
+  ```diff <chemin>
+  @@ -a,b +c,d @@ <contexte>
+   <contexte>
+  +<ligne concernée>
   ```
 - <point>
 
 Vérifié : CI <état> sur <sha court>, [<texte cité>](<lien>) <conforme ou non>, [page actuelle](<url>).
 ````
+
+**Analyse**: decisions first, GitHub for the fine reading. From three
+`##` sections on, the inbox numbers them and shows a « Sommaire »:
+
+````markdown
+<Ce que fait la PR, deux phrases.> **<n> décisions à prendre, dont <k> bloquante(s).** <Ce que couvrent les tests, en une phrase.>
+
+## Décisions à prendre
+
+1. **Bloquant** · **D1 · <la décision en une phrase>.** <Le fait, sa source : PR, commentaire, code.> *Proposé : <ta recommandation>.* [<fichier>:<ligne>](<lien blob pinné>)
+2. **À trancher** · **D2 · …**
+3. **Accepté par l'auteur** · **D3 · …**
+
+## Ce qui change
+
+| Cas | Avant | Après |
+|---|---|---|
+| <situation> | <comportement sur la branche de base> | <comportement de la PR> |
+
+## Pas couvert par les tests
+
+- <cas>, <pourquoi : dit par l'auteur, ou constaté>
+
+## Lire sur GitHub
+
+Commit par commit, dans l'ordre :
+1. [<sha court>](<lien du commit dans la PR>) <sujet> +<a> −<d>, <n> fichiers
+
+Vérifié : CI <état> sur <sha court>, <passe Codex faite ou non>.
+````
+
+- A decision is something the user must accept or refuse, not a
+  finding: an assumption the code rests on, data left behind, a case
+  given up. Three to five; each cites where it comes from, since the
+  user approves on it without reading the code.
+- « Avant » is read on the base branch (`gh api
+  repos/<o>/<n>/contents/<path>?ref=<merge base>`), never inferred from
+  the diff alone.
+- A flow or a chart helps on `XL`: build a review guide with
+  `pr-review-guide` (Flows tab, overview charts) and link it with
+  `--link "page|Guide de revue|<url>"`; the description does not take
+  images.
 
 A point that must be fixed before merging (a CHANGELOG dated on the
 wrong day, a debug line left in, a missing migration) ends with
@@ -142,18 +229,43 @@ come back here:
 
 ```bash
 navette post --key "review:<name>:pr-<number>" --type review \
-  --title "[Demande de review] <owner>/<name>#<number> <title> · ~<temps>" \
+  --title "[Demande de review] <owner>/<name>#<number> <title>" \
   --status waiting --pr "<PR URL>" \
   --description "$(cat "$SCRATCH/triage.md")" \
   --option "Approuver et merger" --option "Approuver seulement" \
-  --option "Lancer la review complète (manual-review-pr)" \
   --option "Pas pour moi, archive"
 ```
+
+On an **Analyse**, the options follow the decisions instead, first the
+one recommended:
+
+- the verdict proposed, with its condition when a decision is blocking
+  (« Approuver, merger après la vérif BAS (D1) »: approve now, merge
+  only once the condition is met, see step 7);
+- « Demander des changements sur D<n> » for each decision to settle,
+  at most two;
+- « Pas pour moi, archive ».
 
 Leave « Approuver et merger » out when a point is « à corriger avant
 merge », when the pull request is a draft, and when it is labelled
 `auto-mergeable:*` (it merges by itself). Keep the options in this
 order: the inbox letters them A, B, C, D.
+
+### 5b. Record the estimate
+
+Right after the post, load the `navette-evidence` skill and record
+size, risk and time on the item, tied to the head that was read:
+
+```bash
+navette estimate --key "review:<name>:pr-<number>" --pr "<PR URL>" \
+  --sha "<headRefOid>" --size <S|M|L|XL> --risk <low|medium|high> \
+  --minutes <n> --lines <lignes à relire> --excluded "<ce qui est exclu>" \
+  --summary "$SCRATCH/estimate.md"
+```
+
+`estimate.md` says in two or three lines, in French, what justifies the
+size and the risk. A failing `navette estimate` is said in the
+« Vérifié » line, not retried in a loop.
 
 The item belongs to the team that tracks the repository, the same as
 its other review items: when `navette post` lands it in the personal
@@ -216,9 +328,18 @@ the item `waiting` with the same options and say so in its first line.
 - « Approuver seulement » is the user's word to approve on GitHub:
   `gh pr review <PR> --approve`, then archive the item and end the
   session (below). Nothing else is posted.
-- « Lancer la review complète » is the user's word to run
-  `manual-review-pr` on the pull request in this session, which stays
-  open.
+- « Demander des changements sur D<n> » is the user's word to post
+  `gh pr review <PR> --request-changes` with the text of D<n> as the
+  item states it, then keep the item `waiting` (« Changements demandés
+  le … ») and the session open for the author's answer.
+- A condition on « Approuver, merger après … »: approve, then merge
+  only once the condition is visibly met on the pull request (the
+  author or the person named says so); until then the item stays
+  `waiting`, its description starting with « Approuvée, merge en
+  attente de : <condition> », with « Merger » to retry.
+- A free text asking for the full review (« review complète », « relis
+  à fond ») is the user's word to run `manual-review-pr` on the pull
+  request in this session, which stays open.
 - « Pas pour moi, archive » archives the item and ends the session
   (below); its description says the review request is still open on
   GitHub.
