@@ -183,6 +183,17 @@ PR's media and of the tab.
    it; `info` (« En cours ») is running work, and the work is finished.
    The user archives the item once read.
 
+   A question still pending on the item (`navette pending` lists them
+   with their item, e.g. « Q625 … item SUP-66 ») pins it to `waiting`
+   whatever `--status` says: the server keeps an item with a pending
+   question « À toi », and no agent command closes a question, only the
+   user archiving the item does. After a merge, such a question is
+   usually moot (the PR went out without its answer): open the
+   description with it, e.g. « Q625 sans objet depuis le merge :
+   archive l'item, ça la clôt », so the user does not read an
+   unexplained « À toi ». On SUP-66 the cleanup said nothing and the
+   user asked why a finished item was still waiting.
+
    `--type` and `--title` create the item when the worktree predates
    this convention. When step 3 or 4 stopped the cleanup, post
    `--status waiting` instead, with what blocks (missing review, open
