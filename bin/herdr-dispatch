@@ -32,7 +32,9 @@ CLEAR_TIMEOUT_SECONDS="${HERDR_DISPATCH_CLEAR_TIMEOUT_SECONDS:-20}"
 PROMPT_START_TIMEOUT_MS=10000
 STALLED_PROMPT_GRACE_MS=30000
 PIDLESS_LOCK_STALE_MINUTES=1
-START_TIMEOUT_MS=60000
+START_TIMEOUT_MS="${HERDR_DISPATCH_START_TIMEOUT_MS:-60000}"
+DCLAUDE="$(dirname "$SELF")/dclaude"
+[[ -x "$DCLAUDE" ]] || DCLAUDE="$(command -v dclaude || true)"
 
 AGENT_NAME_PATTERN='^[a-z][a-z0-9_-]{0,31}$'
 PANE_ID_PATTERN='^[A-Za-z0-9]+:[A-Za-z0-9]+$'
@@ -47,6 +49,13 @@ goes out only once the agent is idle or done, after a Ctrl+C that
 wipes any draft left in its input and a /clear, one at a time, in
 arrival order. A missing -main is started in tab 1 of its
 workspace.
+
+Every Claude is started with dclaude, which picks the Claude account
+of its folder. A running -main or tab Claude whose account is not the
+one of its folder (found by its session in the sessions/ registry of
+each config directory) is never reused: its name is cleared and a new
+Claude is started; a pane on the wrong account fails the job. A
+Claude whose session no registry knows is reused.
 
 Commands:
   enqueue TARGET [OPTIONS]   Queue the prompt read on stdin, print the job id
@@ -465,9 +474,62 @@ agent_field() {
   herdr agent get "$1" 2> /dev/null | json_value "result.agent.$2"
 }
 
+now_ms() {
+  perl -MTime::HiRes=time -e 'printf "%d", time * 1000'
+}
+
+account_of_folder() {
+  (cd "$1" 2> /dev/null && env -u CLAUDE_CONFIG_DIR "$DCLAUDE" --config-dir) || printf '%s\n' "$HOME/.claude"
+}
+
+account_of_session() {
+  local sessions_file
+  [[ -n "$1" ]] || return 0
+  for sessions_file in "$HOME"/.claude/sessions/*.json "$HOME"/.claude-*/sessions/*.json; do
+    [[ -f "$sessions_file" ]] || continue
+    if grep -qF "\"sessionId\":\"$1\"" "$sessions_file"; then
+      dirname "$(dirname "$sessions_file")"
+      return
+    fi
+  done
+}
+
+on_other_account() {
+  local agent_account
+  agent_account="$(account_of_agent "$1")"
+  [[ -n "$agent_account" && "$agent_account" != "$(account_of_folder "$2")" ]]
+}
+
+account_of_agent() {
+  account_of_session "$(agent_field "$1" agent_session.value || true)"
+}
+
+launch_claude() {
+  local job_dir="$1" pane_id="$2" agent="$3" remote_control_name="$4"
+  local line ran deadline renamed remaining waited
+  [[ -x "$DCLAUDE" ]] || { fail_job "$job_dir" "dclaude not found next to $SELF nor in PATH"; return 1; }
+  line="$(printf '%q' "$DCLAUDE") --remote-control $(printf '%q' "$remote_control_name")"
+  ran="$(herdr pane run "$pane_id" "$line" 2>&1)" || { fail_job "$job_dir" "pane run: $ran"; return 1; }
+  deadline=$(( $(now_ms) + START_TIMEOUT_MS ))
+  until [[ "$(agent_field "$pane_id" agent || true)" == "claude" ]]; do
+    [[ "$(now_ms)" -lt "$deadline" ]] || { fail_job "$job_dir" "agent start: no Claude seen in pane $pane_id after ${START_TIMEOUT_MS} ms"; return 1; }
+    sleep 0.5
+  done
+  renamed="$(herdr agent rename "$pane_id" "$agent" 2>&1)" || { fail_job "$job_dir" "agent rename: $renamed"; return 1; }
+  remaining=$(( deadline - $(now_ms) ))
+  [[ "$remaining" -gt 0 ]] || remaining=1
+  waited="$(herdr agent wait "$agent" --until idle --until "done" --timeout "$remaining" 2>&1)" || return 2
+}
+
+retire_agent_on_other_account() {
+  local agent="$1" cwd="$2" cleared
+  on_other_account "$agent" "$cwd" || return 1
+  cleared="$(herdr agent rename "$agent" --clear 2>&1)" || { paint "$RED" "agent rename: $cleared"; return 2; }
+}
+
 start_agent() {
   local job_dir="$1" workspace_id="$2" agent="$3" label="$4"
-  local tab_id anchor_pane cwd split pane_id remote_control_name started
+  local tab_id anchor_pane cwd split pane_id remote_control_name status
 
   tab_id="$(first_tab_id "$workspace_id")" || { fail_job "$job_dir" "tab 1 not found in $workspace_id"; return 1; }
   anchor_pane="$(first_pane_of_tab "$workspace_id" "$tab_id" pane_id)" || { fail_job "$job_dir" "no pane in $tab_id"; return 1; }
@@ -476,28 +538,24 @@ start_agent() {
   pane_id="$(printf '%s' "$split" | json_value result.pane.pane_id)" || { fail_job "$job_dir" "pane split without pane_id"; return 1; }
 
   remote_control_name="$(printf '%s' "$label" | sed 's/^~$/home/')—main"
-  if ! started="$(herdr agent start "$agent" --kind claude --pane "$pane_id" --timeout "$START_TIMEOUT_MS" -- --dangerously-skip-permissions --remote-control "$remote_control_name" 2>&1)"; then
-    case "$started" in
-      *agent_not_ready*) return 0 ;;
-    esac
-    fail_job "$job_dir" "agent start: $started"
-    return 1
-  fi
+  status=0
+  launch_claude "$job_dir" "$pane_id" "$agent" "$remote_control_name" > /dev/null || status=$?
+  [[ "$status" -ne 1 ]] || return 1
 }
 
 start_tab_agent() {
-  local job_dir="$1" workspace_id="$2" agent="$3" cwd="$4" created pane_id renamed started
+  local job_dir="$1" workspace_id="$2" agent="$3" cwd="$4" created pane_id renamed status
 
   created="$(herdr tab create --workspace "$workspace_id" --label "$agent" --cwd "$cwd" --no-focus 2>&1)" || { fail_job "$job_dir" "tab create: $created"; return 1; }
   pane_id="$(printf '%s' "$created" | json_value result.root_pane.pane_id)" || { fail_job "$job_dir" "tab create without root pane"; return 1; }
   renamed="$(herdr pane rename "$pane_id" "$agent" 2>&1)" || { fail_job "$job_dir" "pane rename: $renamed"; return 1; }
-  if ! started="$(herdr agent start "$agent" --kind claude --pane "$pane_id" --timeout "$START_TIMEOUT_MS" -- --dangerously-skip-permissions --remote-control "$agent" 2>&1)"; then
-    case "$started" in
-      *agent_not_ready*) fail_job "$job_dir" "Claude not ready in the new tab $agent (folder trust prompt in $cwd?)" ;;
-      *) fail_job "$job_dir" "agent start: $started" ;;
-    esac
-    return 1
-  fi
+  status=0
+  launch_claude "$job_dir" "$pane_id" "$agent" "$agent" > /dev/null || status=$?
+  case "$status" in
+    0) ;;
+    2) fail_job "$job_dir" "Claude not ready in the new tab $agent (folder trust prompt in $cwd?)"; return 1 ;;
+    *) return 1 ;;
+  esac
 }
 
 wait_for_clear() {
@@ -523,6 +581,18 @@ check_pane_target() {
   [[ -z "$pane_name" ]] || { fail_job "$1" "pane $2 is agent $pane_name: target it by name"; return 1; }
 }
 
+check_pane_account() {
+  local cwd
+  cwd="$(agent_field "$2" cwd || true)"
+  [[ -n "$cwd" ]] || return 0
+  ! on_other_account "$2" "$cwd" || { fail_job "$1" "pane $2 runs Claude on $(account_of_agent "$2"), its folder $cwd belongs to $(account_of_folder "$cwd"): start a Claude there with dclaude"; return 1; }
+}
+
+main_cwd_of() {
+  local tab_id
+  tab_id="$(first_tab_id "$1")" && first_pane_of_tab "$1" "$tab_id" cwd || printf '%s' "$HOME"
+}
+
 wipe_input() {
   local pane wiped
   if valid_pane_id "$2"; then
@@ -535,7 +605,7 @@ wipe_input() {
 }
 
 process_job() {
-  local job_dir="$1" format agent workspace_id label clear tab_cwd agent_workspace mains waited session_before cleared prompted
+  local job_dir="$1" format agent workspace_id label clear tab_cwd agent_workspace mains waited session_before cleared prompted status
   format="$(cat "$job_dir/format" 2> /dev/null || true)"
   if [[ "$format" != "$JOB_FORMAT" ]]; then
     fail_job "$job_dir" "job format ${format:-missing} unknown to herdr-dispatch $VERSION ($SELF), which reads format $JOB_FORMAT: update it"
@@ -548,8 +618,18 @@ process_job() {
   tab_cwd="$(cat "$job_dir/tab_cwd" 2> /dev/null || true)"
 
   agent_workspace="$(agent_field "$agent" workspace_id || true)"
+  if [[ "$agent_workspace" == "$workspace_id" ]] && ! valid_pane_id "$agent"; then
+    status=0
+    retire_agent_on_other_account "$agent" "${tab_cwd:-$(main_cwd_of "$workspace_id")}" || status=$?
+    case "$status" in
+      0) agent_workspace="" ;;
+      1) ;;
+      *) fail_job "$job_dir" "$agent runs on another Claude account and keeps its name"; return 1 ;;
+    esac
+  fi
   if valid_pane_id "$agent"; then
     check_pane_target "$job_dir" "$agent" "$workspace_id" || return 1
+    check_pane_account "$job_dir" "$agent" || return 1
   elif [[ -z "$agent_workspace" && -n "$tab_cwd" ]]; then
     start_tab_agent "$job_dir" "$workspace_id" "$agent" "$tab_cwd" || return 1
   elif [[ -z "$agent_workspace" ]]; then

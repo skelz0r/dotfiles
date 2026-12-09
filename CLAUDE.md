@@ -67,7 +67,8 @@ tidy-commits, agentic-review publish, review-watch and review-dispatch,
 pre-manual-review-pr media downloads,
 ci-watch and ci-dispatch,
 block-secrets, block-hook-bypass and block-plan-only hooks, global
-git hooks, herdr-dispatch queue and new tabs,
+git hooks, herdr-dispatch queue, new tabs and Claude accounts,
+the account dclaude picks for a folder,
 cve-watch outbound requests, memory and version commands, meeting-watch renames and
 what it lists, rubocop-ratchet quotas,
 the opt-in of the global RuboCop cops, dotfiles-test's selection of

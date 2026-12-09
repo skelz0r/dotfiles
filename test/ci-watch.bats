@@ -18,6 +18,8 @@ setup() {
   mkdir -p "$AGS_JOB_STATE_DIR" "$AGS_STAGED_STATE_DIR" "$FAKE_HERDR_WORLD/agents" "$FAKE_HERDR_WORLD/workspaces"
   cp "$REPO_ROOT/test/fixtures/herdr-dispatch/fake-herdr" "$STUB_DIR/herdr"
   chmod +x "$STUB_DIR/herdr"
+  cp "$REPO_ROOT/test/fixtures/herdr-dispatch/fake-claude" "$STUB_DIR/claude"
+  chmod +x "$STUB_DIR/claude"
   printf '1\tHome\t%s' "$HOME" > "$FAKE_HERDR_WORLD/workspaces/w1"
   echo '[]' > "$BATS_TEST_TMPDIR/events"
   echo '[]' > "$BATS_TEST_TMPDIR/repos"

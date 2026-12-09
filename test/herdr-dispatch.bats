@@ -16,7 +16,10 @@ setup() {
   mkdir -p "$FAKE_HERDR_WORLD/agents" "$BATS_TEST_TMPDIR/bin"
   cp "$FIXTURES/fake-herdr" "$STUB_DIR/herdr"
   chmod +x "$STUB_DIR/herdr"
+  cp "$FIXTURES/fake-claude" "$STUB_DIR/claude"
+  chmod +x "$STUB_DIR/claude"
   ln -s "$REPO_ROOT/bin/herdr-dispatch" "$BATS_TEST_TMPDIR/bin/herdr-dispatch"
+  ln -s "$REPO_ROOT/bin/dclaude" "$BATS_TEST_TMPDIR/bin/dclaude"
   DISPATCH="$BATS_TEST_TMPDIR/bin/herdr-dispatch"
 }
 
@@ -33,7 +36,7 @@ add_agent() {
   mkdir -p "$FAKE_HERDR_WORLD/agents/$1"
   echo "$2" > "$FAKE_HERDR_WORLD/agents/$1/workspace_id"
   echo "$3" > "$FAKE_HERDR_WORLD/agents/$1/status"
-  echo session-initial > "$FAKE_HERDR_WORLD/agents/$1/session"
+  echo "session-of-$1" > "$FAKE_HERDR_WORLD/agents/$1/session"
 }
 
 set_status() {
@@ -45,7 +48,11 @@ prompts_of() {
 }
 
 starts() {
-  cat "$FAKE_HERDR_WORLD/starts" 2> /dev/null || true
+  awk -F '|' '{ print $1 " " $4 }' "$FAKE_HERDR_WORLD/launches" 2> /dev/null || true
+}
+
+accounts() {
+  awk -F '|' -v home="$HOME" '{ sub("^" home "/", "~/", $2); print $1 " " ($2 == "" ? "global" : $2) }' "$FAKE_HERDR_WORLD/launches" 2> /dev/null || true
 }
 
 enqueue_main() {
@@ -119,7 +126,7 @@ idle|Second"
   enqueue_main w1 '~' "Cold request"
   wait_until 15 '[[ "$(job_states)" == "sent " ]]'
   assert_equal "$(cat "$FAKE_HERDR_WORLD/splits")" "pane split w1:p1 --direction down --cwd /work/project --no-focus"
-  assert_equal "$(starts)" "--kind claude --pane w1:p2 --timeout 60000 -- --dangerously-skip-permissions --remote-control home—main"
+  assert_equal "$(starts)" "w1:p2 --dangerously-skip-permissions --remote-control home—main"
   assert_equal "$(prompts_of home-main)" "idle|/clear
 idle|Cold request"
 }
@@ -163,7 +170,7 @@ idle|Cold request"
   add_agent apistration-main w9 idle
   enqueue_main wH '📯 Heraldr' "For Heraldr"
   wait_until 15 '[[ "$(job_states)" == "sent " ]]'
-  assert_equal "$(starts | cut -d' ' -f4)|$(prompts_of heraldr-main)" "wH:p2|idle|/clear
+  assert_equal "$(starts | cut -d' ' -f1)|$(prompts_of heraldr-main)" "wH:p2|idle|/clear
 idle|For Heraldr"
   assert_equal "$(prompts_of apistration-main)" ""
 }
@@ -324,13 +331,14 @@ idle|Next"
   echo pane_not_ready > "$FAKE_HERDR_WORLD/start_error"
   enqueue_main w1 '~' "Cold request"
   wait_until 10 '[[ "$(job_states)" == "failed " ]]'
-  assert_contains "$(dispatch_status | cut -f5)" 'agent start: {"error":{"code":"pane_not_ready"'
+  assert_contains "$(dispatch_status | cut -f5)" 'pane run: {"error":{"code":"pane_not_ready"'
 }
 
 @test "a Claude stuck on a question at startup still gets the send once idle" {
+  export HERDR_DISPATCH_START_TIMEOUT_MS=5000
   echo agent_not_ready > "$FAKE_HERDR_WORLD/start_error"
   enqueue_main w1 '~' "After the trust question"
-  wait_until 10 '[[ -f "$FAKE_HERDR_WORLD/starts" ]]'
+  wait_until 10 '[[ -f "$FAKE_HERDR_WORLD/launches" ]]'
   sleep 2
   assert_equal "$(job_states)|$(prompts_of home-main)" "queued |"
   set_status home-main idle
@@ -463,7 +471,7 @@ idle|For Home"
   assert_equal "$status|$output" "2|no such directory: /elsewhere"
   assert_equal "$(job_states)" ""
   assert_equal "$(ls "$FAKE_HERDR_WORLD/workspaces" | tr '\n' ' ')" "w1 w2 "
-  assert_missing "$FAKE_HERDR_WORLD/splits" "$FAKE_HERDR_WORLD/starts"
+  assert_missing "$FAKE_HERDR_WORLD/splits" "$FAKE_HERDR_WORLD/runs"
 }
 
 @test "--cwd shared by the tab 1 of two workspaces is refused rather than picked" {
@@ -512,7 +520,7 @@ add_claude_in() {
   assert_equal "$(dispatch_status | cut -f2-4)" "wA	wA:p5	sent"
   assert_equal "$(prompts_of wA:p5)" "idle|/clear
 idle|From ags"
-  assert_missing "$FAKE_HERDR_WORLD/splits" "$FAKE_HERDR_WORLD/starts"
+  assert_missing "$FAKE_HERDR_WORLD/splits" "$FAKE_HERDR_WORLD/runs"
 }
 
 @test "--home-cwd never targets a Claude outside Home, a named agent or another agent, and starts none" {
@@ -528,7 +536,7 @@ idle|From ags"
   assert_equal "$status" 2
   assert_contains "$output" "no Claude of Home runs in"
   assert_equal "$(job_states)" ""
-  assert_missing "$FAKE_HERDR_WORLD/splits" "$FAKE_HERDR_WORLD/starts"
+  assert_missing "$FAKE_HERDR_WORLD/splits" "$FAKE_HERDR_WORLD/runs"
 }
 
 @test "--home-cwd with two Claude of Home in that path is refused rather than picked" {
@@ -611,7 +619,7 @@ real_path() {
   wait_until 15 '[[ "$(job_states)" == "sent " ]]'
   assert_equal "$(tabs_created)" "wA	review-acme-12	$(real_path "$HOME/work/acme")"
   assert_equal "$(cat "$FAKE_HERDR_WORLD/pane_labels")" "wA:p10	review-acme-12"
-  assert_equal "$(starts)" "--kind claude --pane wA:p10 --timeout 60000 -- --dangerously-skip-permissions --remote-control review-acme-12"
+  assert_equal "$(starts)" "wA:p10 --dangerously-skip-permissions --remote-control review-acme-12"
   assert_equal "$(prompts_of review-acme-12)" "idle|Triage acme#12"
 }
 
@@ -650,6 +658,7 @@ real_path() {
 }
 
 @test "a new tab whose Claude never gets ready leaves the job failed" {
+  export HERDR_DISPATCH_START_TIMEOUT_MS=5000
   tab_world
   echo agent_not_ready > "$FAKE_HERDR_WORLD/start_error"
   printf 'Triage acme#12' | "$DISPATCH" enqueue --new-tab review-acme-12 --cwd "$HOME/work/acme" > /dev/null
@@ -667,4 +676,81 @@ real_path() {
   run bash -c "echo x | '$DISPATCH' enqueue --new-tab review-x-1 --cwd '$HOME/work/nowhere'"
   assert_equal "$status" 2
   assert_equal "$(job_states)" ""
+}
+
+on_account() {
+  mkdir -p "$HOME/$2/sessions"
+  printf '{"pid":1,"sessionId":"%s"}\n' "$(cat "$FAKE_HERDR_WORLD/agents/$1/session")" > "$HOME/$2/sessions/$(printf '%s' "$1" | tr ':' '_').json"
+}
+
+superdocu_world() {
+  tab_world
+  mkdir -p "$HOME/work/superdocu" "$HOME/work/superdocu-worktrees/feature"
+  add_workspace wS 3 'Superdocu' "$HOME/work/superdocu"
+}
+
+@test "a Claude started in a Superdocu folder runs on the Superdocu account, elsewhere on the global one" {
+  superdocu_world
+  printf 'Triage superdocu#7' | "$DISPATCH" enqueue --new-tab review-superdocu-7 --cwd "$HOME/work/superdocu-worktrees/feature" > /dev/null
+  printf 'Triage acme#12' | "$DISPATCH" enqueue --new-tab review-acme-12 --cwd "$HOME/work/acme" > /dev/null
+  printf 'Cold request' | "$DISPATCH" enqueue --workspace wS --label Superdocu > /dev/null
+  wait_until 20 '[[ "$(job_states)" == "sent sent sent " ]]'
+  assert_equal "$(accounts | sort)" "w1:p10 ~/.claude-superdocu
+wA:p11 global
+wS:p2 ~/.claude-superdocu"
+  assert_equal "$(prompts_of review-superdocu-7)|$(prompts_of review-acme-12)" "idle|Triage superdocu#7|idle|Triage acme#12"
+}
+
+@test "a running Claude on the account of its folder is reused, even after a /clear" {
+  superdocu_world
+  printf 'First' | "$DISPATCH" enqueue --workspace wS --label Superdocu > /dev/null
+  wait_until 15 '[[ "$(job_states)" == "sent " ]]'
+  set_status superdocu-main idle
+  printf 'Second' | "$DISPATCH" enqueue --workspace wS --label Superdocu > /dev/null
+  wait_until 15 '[[ "$(job_states)" == "sent sent " ]]'
+  assert_equal "$(starts | wc -l | tr -d ' ')" "1"
+  assert_equal "$(prompts_of superdocu-main)" "idle|/clear
+idle|First
+idle|/clear
+idle|Second"
+}
+
+@test "a -main or a tab Claude on the wrong account is not reused: it loses its name and a new Claude takes it" {
+  superdocu_world
+  add_agent superdocu-main wS idle
+  on_account superdocu-main .claude
+  add_agent review-acme-12 wA idle
+  on_account review-acme-12 .claude-superdocu
+  printf 'For Superdocu' | "$DISPATCH" enqueue --workspace wS --label Superdocu > /dev/null
+  printf 'For Acme' | "$DISPATCH" enqueue --new-tab review-acme-12 --cwd "$HOME/work/acme" > /dev/null
+  wait_until 20 '[[ "$(job_states)" == "sent sent " ]]'
+  assert_equal "$(accounts | sort)" "wA:p10 global
+wS:p2 ~/.claude-superdocu"
+  assert_equal "$(prompts_of wS:p1)$(prompts_of wA:p1)" ""
+  assert_equal "$(prompts_of superdocu-main)|$(prompts_of review-acme-12)" "idle|/clear
+idle|For Superdocu|idle|For Acme"
+}
+
+@test "a Claude whose session no account knows is reused, rather than replaced on every send" {
+  superdocu_world
+  add_agent superdocu-main wS idle
+  printf 'Unknown account' | "$DISPATCH" enqueue --workspace wS --label Superdocu > /dev/null
+  wait_until 15 '[[ "$(job_states)" == "sent " ]]'
+  assert_equal "$(starts)" ""
+  assert_equal "$(prompts_of superdocu-main)" "idle|/clear
+idle|Unknown account"
+}
+
+@test "a pane whose Claude runs on another account than its folder receives nothing" {
+  superdocu_world
+  add_claude_in wS:p5 "$HOME/work/superdocu" idle
+  on_account wS:p5 .claude
+  add_claude_in wS:p6 "$HOME/work/superdocu" idle
+  on_account wS:p6 .claude-superdocu
+  printf 'Wrong account' | "$DISPATCH" enqueue --workspace wS --pane wS:p5 > /dev/null
+  printf 'Right account' | "$DISPATCH" enqueue --workspace wS --pane wS:p6 > /dev/null
+  wait_until 15 '[[ "$(job_states)" == "failed sent " ]]'
+  assert_contains "$(dispatch_status | head -n 1 | cut -f5)" "pane wS:p5 runs Claude on $HOME/.claude, its folder"
+  assert_equal "$(prompts_of wS:p5)|$(prompts_of wS:p6)|$(starts)" "|idle|/clear
+idle|Right account|"
 }

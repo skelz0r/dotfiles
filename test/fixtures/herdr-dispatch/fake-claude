@@ -1,0 +1,18 @@
+#!/bin/sh
+world="$FAKE_HERDR_WORLD"
+pane="$FAKE_HERDR_PANE"
+config_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+session="session-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+printf '%s|%s|%s|%s\n' "$pane" "${CLAUDE_CONFIG_DIR:-}" "$(pwd -P)" "$*" >> "$world/launches"
+sleep "${FAKE_CLAUDE_STARTUP_DELAY:-0.3}"
+mkdir -p "$world/agents/$pane" "$config_dir/sessions"
+echo "${pane%%:*}" > "$world/agents/$pane/workspace_id"
+echo "$pane" > "$world/agents/$pane/pane_id"
+echo "$session" > "$world/agents/$pane/session"
+echo "$config_dir" > "$world/agents/$pane/config_dir"
+printf '{"pid":1,"sessionId":"%s","cwd":"%s"}\n' "$session" "$(pwd -P)" > "$config_dir/sessions/$(printf '%s' "$pane" | tr ':' '_').json"
+if [ "$(cat "$world/start_error" 2>/dev/null)" = agent_not_ready ]; then
+  echo blocked > "$world/agents/$pane/status"
+else
+  echo idle > "$world/agents/$pane/status"
+fi
