@@ -71,7 +71,8 @@ git hooks, herdr-dispatch queue, new tabs and Claude accounts,
 the account dclaude picks for a folder,
 cve-watch outbound requests, memory and version commands, meeting-watch renames and
 what it lists, rubocop-ratchet quotas,
-the opt-in of the global RuboCop cops, dotfiles-test's selection of
+the opt-in of the global RuboCop cops, the keychain entry, throttle
+and token handling of ai-usage, dotfiles-test's selection of
 the tests of a diff);
 the other scripts are covered by lint and `--help` smoke tests. Tests
 go through the CLI boundary with a sandboxed HOME and stubbed external commands (see test/helpers.bash).

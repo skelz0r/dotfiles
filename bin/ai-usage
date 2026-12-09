@@ -1,0 +1,319 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+export LANG="${LANG:-en_US.UTF-8}"
+
+CACHE_DIR="${AI_USAGE_CACHE_DIR:-$HOME/.cache/ai-usage}"
+MIN_INTERVAL=300
+USAGE_URL="https://api.anthropic.com/api/oauth/usage"
+SOURCES=(claude-perso claude-superdocu codex antigravity)
+
+RED=$'\e[31m'
+GREEN=$'\e[32m'
+YELLOW=$'\e[33m'
+BLUE=$'\e[34m'
+BOLD=$'\e[1m'
+DIM=$'\e[2m'
+RESET=$'\e[0m'
+
+usage() {
+  cat << EOF
+Usage: $(basename "$0") [popup|show|refresh]
+
+Show how much of each AI subscription is used: Claude perso
+(\$HOME/.claude), Claude Superdocu (\$HOME/.claude-superdocu), Codex
+(codexbar) and Antigravity (agy). One bar per window, the share used,
+the time left before reset and the pace against an even consumption.
+
+Commands:
+  popup     Show the usage, refresh stale sources in the background and
+            redraw until q or Escape (default on a terminal)
+  show      Print the cached usage once (default otherwise)
+  refresh   Fetch every source not fetched in the last 5 minutes
+
+Each source is called at most once every 5 minutes, failed calls
+included: the Claude usage API answers 429 when called more often. The
+last valid answer stays in $CACHE_DIR and is shown with its age.
+
+Options:
+  -h, --help    Show this help message
+EOF
+}
+
+label_of() {
+  case "$1" in
+    claude-perso) echo "Claude perso" ;;
+    claude-superdocu) echo "Claude Superdocu" ;;
+    codex) echo "Codex" ;;
+    antigravity) echo "Antigravity" ;;
+  esac
+}
+
+now() {
+  date +%s
+}
+
+claude_config_dir() {
+  case "$1" in
+    claude-perso) echo "$HOME/.claude" ;;
+    claude-superdocu) echo "$HOME/.claude-superdocu" ;;
+  esac
+}
+
+claude_keychain_service() {
+  local config_dir="$1"
+  if [[ "$config_dir" == "$HOME/.claude" ]]; then
+    echo "Claude Code-credentials"
+  else
+    echo "Claude Code-credentials-$(printf '%s' "$config_dir" | shasum -a 256 | cut -c1-8)"
+  fi
+}
+
+fetch_claude() {
+  local source="$1" raw="$2" service credentials expires_at token status
+  service="$(claude_keychain_service "$(claude_config_dir "$source")")"
+  if ! credentials="$(security find-generic-password -s "$service" -w 2>/dev/null)"; then
+    echo "aucun jeton dans le trousseau" >&2
+    return 1
+  fi
+  expires_at="$(jq -r '.claudeAiOauth.expiresAt // 0 | floor' <<< "$credentials" 2>/dev/null || echo 0)"
+  if (( expires_at / 1000 <= $(now) )); then
+    echo "jeton expiré, ouvrir une session Claude du compte" >&2
+    return 1
+  fi
+  token="$(jq -r '.claudeAiOauth.accessToken // empty' <<< "$credentials")"
+  credentials=""
+  status="$(printf 'Authorization: Bearer %s\nanthropic-beta: oauth-2025-04-20\n' "$token" |
+    curl -sS --max-time 20 -o "$raw" -w '%{http_code}' -H @- "$USAGE_URL" 2>/dev/null || true)"
+  token=""
+  case "$status" in
+    200) ;;
+    429) echo "API limitée (429)" >&2; return 1 ;;
+    401|403) echo "jeton refusé ($status)" >&2; return 1 ;;
+    ""|000) echo "API injoignable" >&2; return 1 ;;
+    *) echo "API en erreur ($status)" >&2; return 1 ;;
+  esac
+  jq -e '{windows: [
+      (.five_hour | select(.utilization != null) | {label: "Session 5 h", used: .utilization, resets_at, minutes: 300}),
+      (.seven_day | select(.utilization != null) | {label: "Semaine", used: .utilization, resets_at, minutes: 10080}),
+      (.seven_day_opus | select(.utilization != null) | {label: "Semaine Opus", used: .utilization, resets_at, minutes: 10080}),
+      (.seven_day_sonnet | select(.utilization != null) | {label: "Semaine Sonnet", used: .utilization, resets_at, minutes: 10080})
+    ]} | select(.windows | length > 0)' "$raw" 2>/dev/null || { echo "réponse illisible" >&2; return 1; }
+}
+
+fetch_codex() {
+  local raw="$1"
+  if ! timeout 60 codexbar usage --provider codex --source oauth --json > "$raw" 2>/dev/null; then
+    echo "codexbar en échec" >&2
+    return 1
+  fi
+  jq -e '.[0].usage | {windows: [
+      (.primary, .secondary, .tertiary | select(. != null and .usedPercent != null)
+        | {label: (if .windowMinutes == 10080 then "Semaine" elif .windowMinutes == 300 then "Session 5 h" else "\(.windowMinutes) min" end),
+           used: .usedPercent, resets_at: .resetsAt, minutes: .windowMinutes})
+    ]} | select(.windows | length > 0)' "$raw" 2>/dev/null || { echo "réponse illisible" >&2; return 1; }
+}
+
+agy_is_safe() {
+  local version
+  version="$(agy --version 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
+  [[ -n "$version" ]] || return 1
+  local major minor patch
+  IFS=. read -r major minor patch <<< "$version"
+  (( major > 1 || (major == 1 && minor > 1) || (major == 1 && minor == 1 && patch > 10) ))
+}
+
+fetch_antigravity() {
+  local raw="$1"
+  if ! command -v agy > /dev/null; then
+    echo "agy absent" >&2
+    return 1
+  fi
+  if ! agy_is_safe; then
+    echo "agy trop ancien pour /usage" >&2
+    return 1
+  fi
+  if ! (cd "$CACHE_DIR" && timeout 20 agy -p /usage --output-format json > "$raw" 2>/dev/null); then
+    echo "agy en échec" >&2
+    return 1
+  fi
+  jq -e 'select(.status == "SUCCESS") | {windows: [
+      .command.data.groups[] as $group | $group.buckets[] | select(.remaining_fraction != null)
+        | {label: "\($group.name | sub(" [Mm]odels$"; "")) · \(if .window == "weekly" then "Semaine" elif .window == "daily" then "Jour" elif .window == "5h" then "Session 5 h" else .window end)",
+           used: ((1 - .remaining_fraction) * 100),
+           resets_at: .reset_time,
+           minutes: (if .window == "weekly" then 10080 elif .window == "daily" then 1440 elif .window == "5h" then 300 else null end)}
+    ]} | select(.windows | length > 0)' "$raw" 2>/dev/null || { echo "réponse illisible" >&2; return 1; }
+}
+
+fetch_source() {
+  local source="$1" raw fetched normalized error
+  raw="$(mktemp "$CACHE_DIR/.$source.raw.XXXXXX")"
+  fetched="$(mktemp "$CACHE_DIR/.$source.fetched.XXXXXX")"
+  normalized="$(mktemp "$CACHE_DIR/.$source.json.XXXXXX")"
+  error="$(case "$source" in
+    claude-*) fetch_claude "$source" "$raw" ;;
+    codex) fetch_codex "$raw" ;;
+    antigravity) fetch_antigravity "$raw" ;;
+  esac 2>&1 > "$fetched" || true)"
+  if jq -e '.windows' "$fetched" > /dev/null 2>&1; then
+    jq --argjson fetched_at "$(now)" '. + {fetched_at: $fetched_at}' "$fetched" > "$normalized"
+    mv "$normalized" "$CACHE_DIR/$source.json"
+    rm -f "$CACHE_DIR/$source.error"
+  else
+    printf '%s\n' "$(tail -1 <<< "${error:-réponse vide}")" > "$CACHE_DIR/$source.error"
+    rm -f "$normalized"
+  fi
+  rm -f "$raw" "$fetched"
+}
+
+is_stale() {
+  local stamp="$CACHE_DIR/$1.attempt" last
+  [[ -f "$stamp" ]] || return 0
+  last="$(cat "$stamp" 2>/dev/null || echo 0)"
+  [[ "$last" =~ ^[0-9]+$ ]] || return 0
+  (( $(now) - last >= MIN_INTERVAL ))
+}
+
+refresh() {
+  mkdir -p "$CACHE_DIR"
+  chmod 700 "$CACHE_DIR"
+  local source pids=()
+  for source in "${SOURCES[@]}"; do
+    is_stale "$source" || continue
+    now > "$CACHE_DIR/$source.attempt"
+    fetch_source "$source" &
+    pids+=("$!")
+  done
+  local pid
+  for pid in "${pids[@]+"${pids[@]}"}"; do
+    wait "$pid" || true
+  done
+}
+
+human_duration() {
+  local seconds="$1"
+  if (( seconds < 3600 )); then
+    echo "$(( seconds / 60 )) min"
+  elif (( seconds < 86400 )); then
+    printf '%d h %02d\n' "$(( seconds / 3600 ))" "$(( seconds % 3600 / 60 ))"
+  else
+    echo "$(( seconds / 86400 )) j $(( seconds % 86400 / 3600 )) h"
+  fi
+}
+
+bar() {
+  local used="$1" width=24 color filled
+  if (( used >= 80 )); then color="$RED"; elif (( used >= 50 )); then color="$YELLOW"; else color="$GREEN"; fi
+  filled=$(( (used * width + 50) / 100 ))
+  (( filled > width )) && filled=$width
+  local full="" empty="" i
+  for (( i = 0; i < filled; i++ )); do full+="█"; done
+  for (( i = filled; i < width; i++ )); do empty+="░"; done
+  printf '%s%s%s%s%s' "$color" "$full" "$DIM" "$empty" "$RESET"
+}
+
+pace() {
+  local used="$1" expected="$2" delta
+  [[ -n "$expected" ]] || return 0
+  delta=$(( used - expected ))
+  if (( delta >= 3 )); then
+    printf '%sen avance de %d %%%s' "$RED" "$delta" "$RESET"
+  elif (( delta <= -3 )); then
+    printf '%sen réserve de %d %%%s' "$GREEN" "$(( -delta ))" "$RESET"
+  else
+    printf 'dans le rythme'
+  fi
+}
+
+windows_of() {
+  jq -r --argjson now "$(now)" '
+    def epoch: if . == null or . == "" then null else (sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601) end;
+    .windows[] | (.resets_at | epoch) as $reset
+    | ($reset | if . == null then "" else . - $now end) as $left
+    | (if $reset != null and .minutes != null and $left > 0
+        then ((.minutes * 60 - $left) * 100 / (.minutes * 60) | floor) else "" end) as $expected
+    | [.label, (.used | round), $left, $expected] | @tsv' "$1"
+}
+
+render_source() {
+  local source="$1" label cache error fetched_at age
+  label="$(label_of "$source")"
+  cache="$CACHE_DIR/$source.json"
+  error="$(cat "$CACHE_DIR/$source.error" 2>/dev/null || true)"
+  if [[ ! -s "$cache" ]]; then
+    printf '%s%s  %s%s\n\n' "$DIM" "$label" "${error:-pas encore de données}" "$RESET"
+    return
+  fi
+  fetched_at="$(jq -r '.fetched_at // 0' "$cache")"
+  age="$(( $(now) - fetched_at ))"
+  if (( age < 60 )); then age="à l'instant"; else age="il y a $(human_duration "$age")"; fi
+  printf '%s%s%s  %s%s%s' "$BOLD$BLUE" "$label" "$RESET" "$DIM" "$age" "$RESET"
+  [[ -n "$error" ]] && printf '  %s%s%s' "$YELLOW" "$error" "$RESET"
+  printf '\n'
+  local name used left expected reset_text
+  while IFS=$'\t' read -r name used left expected; do
+    if [[ -z "$left" ]]; then
+      reset_text=""
+    elif (( left <= 0 )); then
+      reset_text="${DIM}fenêtre réinitialisée depuis${RESET}"
+      expected=""
+    else
+      reset_text="reset dans $(human_duration "$left")"
+    fi
+    printf '  %s%*s %s %3d %%  %s' "$name" "$(( 22 - ${#name} ))" "" "$(bar "$used")" "$used" "$reset_text"
+    [[ -n "$expected" ]] && printf ' · %s' "$(pace "$used" "$expected")"
+    printf '\n'
+  done < <(windows_of "$cache")
+  printf '\n'
+}
+
+show() {
+  local source
+  for source in "${SOURCES[@]}"; do
+    render_source "$source"
+  done
+}
+
+cache_signature() {
+  ls -l "$CACHE_DIR" 2>/dev/null | md5 -q 2>/dev/null || ls -l "$CACHE_DIR" 2>/dev/null | md5sum
+}
+
+popup() {
+  mkdir -p "$CACHE_DIR"
+  nohup "$0" refresh > /dev/null 2>&1 &
+  printf '\e[?25l'
+  trap 'printf "\e[?25h"' EXIT
+  local signature="" drawn_at=0 key
+  while true; do
+    if [[ "$(cache_signature)" != "$signature" ]] || (( $(now) - drawn_at >= 30 )); then
+      signature="$(cache_signature)"
+      drawn_at="$(now)"
+      printf '\e[H\e[2J'
+      show
+      printf '%sq ou Échap pour fermer%s' "$DIM" "$RESET"
+    fi
+    if read -rsn1 -t 1 key; then
+      case "$key" in
+        q|Q|$'\e') return 0 ;;
+      esac
+    fi
+  done
+}
+
+main() {
+  local command="${1:-}"
+  if [[ -z "$command" ]]; then
+    if [[ -t 0 && -t 1 ]]; then command=popup; else command=show; fi
+  fi
+  case "$command" in
+    -h|--help) usage ;;
+    popup) popup ;;
+    show) show ;;
+    refresh) refresh ;;
+    *) usage >&2; exit 1 ;;
+  esac
+}
+
+main "$@"
