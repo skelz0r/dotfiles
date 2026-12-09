@@ -282,7 +282,7 @@ success "Agents skills installed"
 # under ~/work/superdocu*): shares the global config, keeps its own login
 log "Linking the Superdocu Claude account to the global config..."
 ensure_dir "$HOME/.claude-superdocu"
-for shared in CLAUDE.md skills hooks agents commands statusline-command.sh settings.json; do
+for shared in CLAUDE.md skills hooks agents commands statusline-command.sh settings.json plugins; do
   if [[ -e "$HOME/.claude/$shared" || -L "$HOME/.claude/$shared" ]]; then
     safe_symlink "$HOME/.claude/$shared" "$HOME/.claude-superdocu/$shared"
   else
