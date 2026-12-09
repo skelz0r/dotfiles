@@ -269,8 +269,8 @@ says so. Everything above holds, with these changes.
     options `Implémenter`, `Poster les brouillons seulement`,
     `Abandonner`; the first line says what is expected and that the
     worktree is clean with 0 commit ahead;
-  - on `Implémenter`: `plan-only off .`, then `/implement-plan <plan
-    file>`, then the normal end of a topic (atomic commits, PR or
+  - on `Implémenter`: `plan-only off .`, implement the steps of the
+    plan file, then the normal end of a topic (atomic commits, PR or
     direct push, `codex-review`, `pr-proof`, item updated as in step 3);
   - on `Poster les brouillons seulement`: `plan-only off .`, post the
     drafts as written in the plan, then `/cleanup`;
