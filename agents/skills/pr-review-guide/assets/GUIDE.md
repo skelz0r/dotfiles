@@ -22,6 +22,21 @@ La [PR #<n>](pr:) fait <N> fichiers et <N> lignes, dont l'essentiel est
 ordre. Les liens pointent sur le commit [`<sha7>`](tree:), tête de la branche
 au moment de la rédaction.
 
+<!-- Ce que le relecteur doit lire d'abord : 1 à 6 points, du plus grave au
+moins grave, chacun lié au code. critique : une erreur ici coûte de l'argent,
+des données, un accès, ou passe inaperçue (job, concurrence, expiration) ;
+important : logique fragile ou non couverte ; à valider : une décision ou
+une supposition que le relecteur doit accepter (qui s'adapte si c'est faux).
+Pas un résumé de la PR : ce qui peut être faux. -->
+
+::: priorities
+**À relire en priorité**
+
+1. [critique]{.risk} **<ce qui peut casser>** : <pourquoi, dans quel cas>. [`<fichier>`](gh:<chemin>#L10-L20)
+2. [important]{.risk} **<logique fragile>** : <ce qui la rend fragile, ce qui la couvre ou pas>. [`<fichier>`](gh:<chemin>#L10)
+3. [à valider]{.risk} **<décision ou supposition>** : <alternative écartée, qui s'adapte si c'est faux>. [`<fichier>`](gh:<chemin>#L10)
+:::
+
 <!-- tab: Vue d'ensemble -->
 
 ::: callout
@@ -97,14 +112,6 @@ de valeur vides est un intertitre. Sans cible, retirer target. -->
 | Avant | Après | Pourquoi |
 | --- | --- | --- |
 | <comportement> | <comportement> | <raison> |
-
-<!-- Une décision qui repose sur une supposition est présentée comme telle. -->
-
-::: {.callout .warning}
-**Hypothèse**
-
-<Ce qu'on suppose, pourquoi, et qui devra s'adapter si c'est faux.>
-:::
 
 <!-- tab: Flows -->
 <!-- Seulement si la PR change un parcours sur plusieurs écrans ou canaux, ou si plusieurs points d'entrée convergent vers une même logique. Voir « Flows tab » dans references/content.md. -->

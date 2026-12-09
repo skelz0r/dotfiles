@@ -81,6 +81,15 @@ ln -s ~/share/<slug> <working-dir>/sandbox/<slug>
 
 ### 5. Write `GUIDE.md`
 
+Start with the `::: priorities` block of the intro: what the reviewer
+must read first because it can be wrong, 1 to 6 items from `critique`
+(money, data, access, or a failure nobody would notice) to `important`
+(fragile or uncovered logic) to `à valider` (a decision or an assumption
+the reviewer accepts, with who adapts if it is wrong), each linked to the
+code. It is the block the reader opens the guide for: a summary of the PR
+there, or "nothing critical" without having looked for it, defeats it.
+The build refuses a guide without it.
+
 Fill the front matter (`repo`, full `sha`, `pr`, `checkout` pointing at the
 local clone so links are verified), then the intro and the five tabs of the
 skeleton, plus the Flows and Design tabs when their signals fire (delete
@@ -132,7 +141,7 @@ type (file or directory), line anchors are within the file, commits belong
 to the branch, no GitHub link is pinned to a branch name, no table row is
 split by a stray `|`, no link is left unresolved, every `#anchor` exists,
 no id is duplicated, every image and video exists, no unused file sits in
-`img/`, the proof's media are
+`img/`, the priorities block is complete and ordered, the proof's media are
 downloaded and the proof is at the guide's commit.
 
 Then look at every tab as described in `static-page`.
@@ -176,8 +185,8 @@ These come from iterations on a real guide; each was a correction.
   (`gh:…#L43`), directories with `tree:`, commits to their page in the PR.
   Never link a branch name: the guide outlives the branch.
 - **Label assumptions as assumptions.** A decision that rests on a belief
-  ("nobody relies on these codes") is stated as a hypothesis, with why it
-  is believed and who adapts if it is wrong, in a `warning` callout.
+  ("nobody relies on these codes") is an `à valider` priority, with why it
+  is believed and who adapts if it is wrong.
 - **Behaviour changes in a Before / After / Why table**, so a reviewer
   can check each one against the code.
 - **Show the real failure messages** of the safety nets: they tell a

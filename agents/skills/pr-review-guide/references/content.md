@@ -13,7 +13,7 @@ gh pr view <n> --json title,url,commits,additions,deletions,changedFiles
 ```
 
 Put the full hash in `sha`. When the branch moves, bump `sha`, rebuild, and
-reread the tabs that describe what changed: `build.py` catches a file that
+reread the priorities and the tabs that describe what changed: `build.py` catches a file that
 no longer exists or an anchor past the end of a file, not a line that moved
 inside a file.
 
@@ -41,8 +41,6 @@ Mechanical changes are the same one-line edit repeated across many files
 - What ships, by surface the user touches (route, screen, command, SDK).
 - What can be skimmed, with the numbers above.
 - Behaviour changes users will notice, as a Before / After / Why table.
-- Any decision resting on an assumption, in a `warning` callout titled
-  as such: what is assumed, why it is believed, who adapts if it is wrong.
 
 Charts, each only when the PR gives the numbers, all in markdown (syntax in
 the docstring of `build.py`):

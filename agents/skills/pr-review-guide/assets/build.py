@@ -16,8 +16,15 @@ they answer 404 to an anonymous request.
 
 GUIDE.md syntax, on top of CommonMark:
   front matter       title, repo (owner/name), sha (40 hex), plus optional kicker,
-                     lang, pr, checkout (local clone used to verify links), footer
+                     lang, pr, checkout (local clone used to verify links), footer,
+                     type (`design-review` for manual-review-pr's page: no
+                     priorities block required, no Proofs tab)
   <!-- tab: Name --> starts a tab; what comes before the first one is the intro
+  ::: priorities     required, in the intro: what the reviewer must read
+                     first, as a list whose items each start with a level,
+                     [critique]{.risk}, [important]{.risk} or
+                     [à valider]{.risk} (en: critical, important, to
+                     validate), in that order, and link the code (gh:)
   <iframe class="ux-frame" src="ux/index.html" title="…"></iframe> embeds the
     UX guide published under ux/ (ux-guide skill); the build refuses a
     missing file
@@ -90,10 +97,10 @@ sys.dont_write_bytecode = True
 import diagrams  # noqa: E402
 
 LABELS = {
-    "fr": {"tabs": "Sections du guide", "footer": "Guide de revue — liens figés sur le commit {sha}.",
+    "fr": {"risks": ["critique", "important", "à valider"], "tabs": "Sections du guide", "footer": "Guide de revue — liens figés sur le commit {sha}.",
            "proofs": "Preuves", "proof_intro": "Repris du [commentaire de preuve]({url}) de la PR, au commit {sha}.",
            "on_target": "sur la cible", "above": "au-dessus", "below": "en dessous", "total": "total"},
-    "en": {"tabs": "Guide sections", "footer": "Review guide — links pinned to commit {sha}.",
+    "en": {"risks": ["critical", "important", "to validate"], "tabs": "Guide sections", "footer": "Review guide — links pinned to commit {sha}.",
            "proofs": "Proofs", "proof_intro": "Taken from the PR's [proof comment]({url}), at commit {sha}.",
            "on_target": "on target", "above": "above", "below": "below", "total": "total"},
 }
@@ -467,7 +474,12 @@ def transform(ast, links, labels):
             return stack_chart(node["c"][0], walk(node["c"][1], visit), labels)
         if kind == "Div" and "flow" in node["c"][0][1]:
             return flow(node["c"][0], walk(node["c"][1], visit))
-        if kind == "Div" and "callout" in node["c"][0][1]:
+        if kind == "Span" and "risk" in node["c"][0][1]:
+            level = stringify(node).strip().lower()
+            if level in labels["risks"]:
+                node["c"][0][1].append(f"risk-{labels['risks'].index(level)}")
+            return None
+        if kind == "Div" and {"callout", "priorities"} & set(node["c"][0][1]):
             blocks = node["c"][1]
             if blocks and blocks[0]["t"] == "Para" and len(blocks[0]["c"]) == 1 and blocks[0]["c"][0]["t"] == "Strong":
                 blocks[0] = {"t": "Div", "c": [["", ["callout-title"], []], [{"t": "Plain", "c": blocks[0]["c"][0]["c"]}]]}
@@ -606,6 +618,40 @@ def check_output(page):
     for img in re.findall(r"<img [^>]*>", page):
         if 'alt=""' in img:
             warn(f"image without alt text: {img[:80]}")
+
+
+def div_content(page, start):
+    depth = 1
+    for tag in re.finditer(r"<(/?)div\b", page[start:]):
+        depth += -1 if tag.group(1) else 1
+        if depth == 0:
+            return page[start:start + tag.start()]
+    return page[start:]
+
+
+def check_priorities(intro, repo, labels):
+    """The reviewer opens the guide to know what can break: the intro must say it, item by item."""
+    blocks = [div_content(intro, match.end()) for match in re.finditer(r'<div class="priorities">', intro)]
+    example = f"::: priorities, items starting with [{labels['risks'][0]}]{{.risk}}"
+    if len(blocks) != 1:
+        warn(f"the intro needs exactly one priorities block ({example}), found {len(blocks)}")
+        return
+    items = re.findall(r"<li>(.*?)</li>", blocks[0], re.S)
+    if not items:
+        warn(f"the priorities block holds no list item ({example})")
+    ranks = []
+    for item in items:
+        level = re.match(r'\s*(?:<p>)?<span class="risk risk-(\d)">', item)
+        summary = re.sub("<[^>]+>", "", item).strip()[:60]
+        if not level:
+            warn(f"priority without a known level ({' / '.join(labels['risks'])}): {summary}")
+            continue
+        ranks.append(int(level.group(1)))
+        anchored = re.search(rf'href="https://github\.com/{re.escape(repo)}/(?:blob/[^"#]+#L\d|pull/\d+/commits/|commit/)', item)
+        if not anchored:
+            warn(f"priority without a link to the lines at stake (gh:path#L10-L20 or commit:): {summary}")
+    if ranks != sorted(ranks):
+        warn(f"priorities out of order: {' then '.join(labels['risks'])}")
 
 
 def bust_cache(page):
@@ -779,7 +825,7 @@ def download_media(url):
 
 def proof_tab(meta, labels):
     """The PR's proof comment as rendered by GitHub, its media made local."""
-    if not meta.get("pr"):
+    if not meta.get("pr") or meta.get("type") == "design-review":
         return None
     comment = proof_comment(meta["repo"], meta["pr"])
     if not comment:
@@ -840,6 +886,8 @@ def main():
     parts = re.split(r"^<!-- tab: (.+?) -->\s*$", rendered, flags=re.M)
     intro, tabs = parts[0], list(zip(parts[1::2], parts[2::2]))
     intro = intro.replace("<p>", '<p class="lede">', 1)
+    if meta.get("type") != "design-review":
+        check_priorities(intro, meta["repo"], labels)
 
     proofs = proof_tab(meta, labels)
     if proofs:

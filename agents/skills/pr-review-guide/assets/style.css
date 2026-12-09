@@ -275,3 +275,13 @@ footer { border-top: 2px solid var(--primary); padding: 1.5rem 0; font-size: .81
 .proof img[width] { display: inline-block; vertical-align: top; margin-right: .5rem; }
 .proof .highlight pre, .proof pre { overflow-x: auto; }
 .proof details { margin: 0 0 1rem; }
+
+/* Priorities block of the intro: what the reviewer reads first */
+.priorities { border: 1px solid var(--border); border-left: 4px solid var(--error); padding: 1.25rem 1.5rem; margin: 1.5rem 0 2rem; background: var(--surface); }
+.priorities .callout-title { font-weight: 700; margin-bottom: .5rem; }
+.priorities ol, .priorities ul { margin: 0; padding-left: 1.25rem; }
+.priorities li { margin: .4rem 0; }
+.risk { display: inline-block; font-size: .75rem; font-weight: 700; text-transform: uppercase; letter-spacing: .02em; padding: .05rem .45rem; border-radius: 4px; margin-right: .35rem; }
+.risk-0 { background: var(--error-bg); color: var(--error); }
+.risk-1 { background: var(--warning-bg); color: var(--warning); }
+.risk-2 { background: var(--info-bg); color: var(--info); }
