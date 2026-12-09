@@ -162,10 +162,37 @@ PR's media and of the tab.
 
    ```bash
    KEY="worktree:$(basename "$PRIMARY_ROOT"):$(basename <worktree path>)"
-   navette post --key "$KEY" --type cleanup --title "<PR title>" \
+   navette post --key "$KEY" \
      --description "<what was removed, PR merged>" \
-     --link "pr|PR #<n>|<PR url>" --status unread
+     --link "pr|PR #<n>|<PR url>" --status <done|unread>
    ```
+
+   Never pass `--type` to an item that exists: the post keeps its kind
+   (feature, bugfix…), which the inbox filters and counts on. Stamping
+   `cleanup` over it made 350 items of 530 in a month read as cleanups.
+   When no item has the key (a worktree older than this convention),
+   that post is refused without creating anything (« title est
+   obligatoire ; kind n'est pas valide »): post again with
+   `--type <kind of the work> --title "<PR title>"`, the kind of the
+   work, never `cleanup`.
+
+   The status says whether the user has already seen the work:
+   - `done` when the merge came from the user: they merged it
+     themselves, ordered it in this session (a message they typed, an
+     explicit « merge » or `--force`), or through an order on the item
+     (`navette show <item id>` lists them under « Actions demandées »,
+     e.g. a click on « Merger »). They saw it, and archiving spares
+     them the click that was the inbox's most frequent gesture;
+   - `unread` (« À lire ») when the session merged or pushed on its
+     own, under the project's rules (an autonomous bugfix or
+     refactoring, internal tooling pushed straight to the default
+     branch): `done` would hide the item from the inbox's default view
+     and the work would end without the user ever seeing it. A `/start`
+     brief or a job's prompt is not an order from the user, even when
+     it says to push and clean up;
+   - `unread` in doubt. Never `info` (« En cours »): the work is
+     finished. GitHub's `mergedBy` cannot tell them apart: agents merge
+     with the user's own `gh` account.
 
    Every checkable fact the description states carries a link, never a
    bare claim: the PR, and when the work landed without one (pushed
@@ -173,32 +200,27 @@ PR's media and of the tab.
    (`--link "link|Commits|https://github.com/<owner>/<repo>/compare/<a>...<b>"`)
    and the CI run announced green (`--link "chart|CI verte|<run URL>"`).
    What is left to do is a ticket link or, with `--status waiting`, an
-   `--option`, not a closing sentence. `navette post` warns on a
-   cleanup without any link (`result_without_link`) and on a URL of
-   the description missing from the links (`url_not_in_links`).
-
-   `unread` (« À lire »), never `done` nor `info`: `done` archives the
-   item, hidden by the inbox's default view, so a worktree that ran
-   autonomously up to its merge would end without the user ever seeing
-   it; `info` (« En cours ») is running work, and the work is finished.
-   The user archives the item once read.
+   `--option`, not a closing sentence. `navette post` warns on an
+   `unread` post without any link (`result_without_link`), not on a
+   `done` one: link it all the same. It also warns on a URL of the
+   description missing from the links (`url_not_in_links`).
 
    A question still pending on the item (`navette pending` lists them
-   with their item, e.g. « Q625 … item SUP-66 ») pins it to `waiting`
-   whatever `--status` says: the server keeps an item with a pending
-   question « À toi », and no agent command closes a question, only the
-   user archiving the item does. After a merge, such a question is
-   usually moot (the PR went out without its answer): open the
-   description with it, e.g. « Q625 sans objet depuis le merge :
-   archive l'item, ça la clôt », so the user does not read an
-   unexplained « À toi ». On SUP-66 the cleanup said nothing and the
-   user asked why a finished item was still waiting.
+   with their item, e.g. « Q625 … item SUP-66 ») wins over both: post
+   `unread`, never `done`. The server keeps an item with a pending
+   question « À toi » whatever `--status` says, except `done`, which
+   would archive it with the question left open, and no agent command
+   closes a question, only the user archiving the item does. After a
+   merge, such a question is usually moot (the PR went out without its
+   answer): open the description with it, e.g. « Q625 sans objet
+   depuis le merge : archive l'item, ça la clôt », so the user does not
+   read an unexplained « À toi ». On SUP-66 the cleanup said nothing
+   and the user asked why a finished item was still waiting.
 
-   `--type` and `--title` create the item when the worktree predates
-   this convention. When step 3 or 4 stopped the cleanup, post
-   `--status waiting` instead, with what blocks (missing review, open
-   findings, unpublished commits) in the first line: the item must not
-   look finished while the worktree is still there.
+   When step 3 or 4 stopped the cleanup, post `--status waiting`
+   instead, with what blocks (missing review, open findings,
+   unpublished commits) in the first line: the item must not look
+   finished while the worktree is still there.
 
 9. Always close the tab of the worktree if it exists, whichever way
    step 5 went. Detect the multiplexer like `/start`: herdr when
