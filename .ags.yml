@@ -2,7 +2,7 @@ version: 1
 
 jobs:
   cve-watch:
-    schedule: "0 * * * *"
+    schedule: "10 * * * *"
     catch_up: 1h
     precheck: bin/cve-watch --trust-version-command ~/work/freebox-delta-vm
     precheck_timeout: 2m
