@@ -1,7 +1,15 @@
 #!/usr/bin/env python3
-"""Builds index.html from GUIDE.md. Edit GUIDE.md, then run `python3 build.py`.
+"""Builds a guide's index.html from its GUIDE.md, always run from the skill:
 
-index.html is overwritten on each run: never edit it by hand. Requires pandoc
+  python3 <skill>/assets/build.py <guide dir> [--check-urls]
+
+The guide directory holds GUIDE.md, diagrams.py (its Flows diagrams, when
+any), theme.css (the project's tokens) and img/. style.css is copied from the
+skill at each build, so a fix of the skill reaches every guide rebuilt. A
+guide made before that (own build.py, tokens inside style.css) is migrated
+on its first build: tokens and extra rules moved to theme.css, local
+build.py removed. Exits 1 on any warning. index.html is overwritten on each
+run: never edit it by hand. Requires pandoc
 (3.x, for commonmark_x). `--check-urls` also fetches every external link; links into
 a private repository are checked with `gh` (the pinned commit is pushed), since
 they answer 404 to an anonymous request.
@@ -50,13 +58,15 @@ Proofs tab, never written by hand: with `pr` set, the build fetches the
 PR's proof comment (pr-proof skill, `<!-- pr-proof -->` or "Proof at"),
 downloads its captures and videos into img/proofs/ (links into a private
 repository's attachments only work signed in on GitHub) and inserts it as
-the second tab. No comment yet: a warning, rebuild once pr-proof posted it.
+the second tab. No comment yet: a note, rebuild once pr-proof posted it.
 
 Links are resolved on pandoc's syntax tree, so code blocks and inline code
 are never touched, and the document is rendered in one pass, so every id is
 unique across tabs.
 """
 
+import hashlib
+import shutil
 import html
 import json
 import pathlib
@@ -66,11 +76,18 @@ import sys
 import urllib.parse
 import urllib.request
 
-import diagrams
-
-ROOT = pathlib.Path(__file__).parent
+SKILL = pathlib.Path(__file__).resolve().parent
+ARGS = [arg for arg in sys.argv[1:] if not arg.startswith("--")]
+ROOT = pathlib.Path(ARGS[0]).expanduser().resolve() if ARGS else pathlib.Path.cwd()
+if ROOT == SKILL:
+    sys.exit("usage: python3 <skill>/assets/build.py <guide dir>: this directory holds the skill's skeleton "
+             "or a stale copy of build.py, run the skill's build.py on the guide directory")
 SOURCE = ROOT / "GUIDE.md"
 OUTPUT = ROOT / "index.html"
+sys.path.insert(0, str(ROOT))
+sys.dont_write_bytecode = True
+
+import diagrams  # noqa: E402
 
 LABELS = {
     "fr": {"tabs": "Sections du guide", "footer": "Guide de revue — liens figés sur le commit {sha}.",
@@ -88,6 +105,7 @@ SUBTAB_SPLIT = re.compile(r"^<!-- subtab: (.+?) -->\s*$", re.M)
 GITHUB_URL = re.compile(r"^https?://github\.com/([^/]+/[^/]+)/(blob|tree)/([^/]+)/?(.*)$")
 ANCHOR = re.compile(r"^L(\d+)(?:C\d+)?(?:-L(\d+)(?:C\d+)?)?$")
 WARNINGS = []
+NOTES = []
 PROOF_MARKER = "<!-- pr-proof -->"
 PROOF_MEDIA = re.compile(r"https://(?:private-user-images\.githubusercontent\.com|user-images\.githubusercontent\.com"
                          r"|github\.com/user-attachments/assets)/[^\"'\s<>]+")
@@ -136,11 +154,28 @@ class Links:
         self.checkout = meta.get("checkout", "")
         self.source = source
         self.count = 0
+        if self.checkout and not pathlib.Path(self.checkout).expanduser().is_dir():
+            self.checkout = self.surviving_clone(meta)
+            meta["checkout"] = self.checkout
         if not self.checkout:
             warn("no `checkout` in the front matter: gh:, tree: and commit: links are not verified")
         elif self.git("cat-file", "-e", f"{self.sha}^{{commit}}").returncode:
             warn(f"commit {self.sha[:10]} not found in {self.checkout}")
             self.checkout = ""
+
+    def surviving_clone(self, meta):
+        """The worktree named in `checkout` was removed after its PR: use the clone it came from."""
+        gone = pathlib.Path(meta["checkout"]).expanduser()
+        for parent in gone.parents:
+            for candidate in (parent, parent.with_name(parent.name.removesuffix("-worktrees"))):
+                if candidate.is_dir() and not subprocess.run(
+                        ["git", "-C", str(candidate), "cat-file", "-e", f"{self.sha}^{{commit}}"], capture_output=True).returncode:
+                    top = subprocess.run(["git", "-C", str(candidate), "rev-parse", "--show-toplevel"],
+                                         capture_output=True, text=True).stdout.strip() or str(candidate)
+                    NOTES.append(f"checkout {gone} is gone: links verified in {top}")
+                    return top
+        warn(f"checkout {gone} is gone and no clone above it holds {self.sha[:10]}: set `checkout`")
+        return ""
 
     def git(self, *args):
         return subprocess.run(["git", "-C", self.checkout, *args], capture_output=True, text=True)
@@ -547,12 +582,74 @@ def check_output(page):
         warn(f"fenced div rendered as text: {leftover} (variants go in braces: ::: {{.callout .warning}})")
     for leftover in sorted(set(re.findall(r"\[[^\]<>]+\]\[[^\]<>]*\]", text))):
         warn(f"unresolved reference link {leftover}")
-    for tag, src in re.findall(r'<(img|iframe) [^>]*src="([^"]+)"', page):
-        if not re.match(r"[a-z]+:", src) and not (ROOT / urllib.parse.unquote(src)).exists():
-            warn(f"missing {'image' if tag == 'img' else 'embedded page'} {src}")
+    used = set()
+    for tag, src in re.findall(r'<(img|iframe|video|source) [^>]*src="([^"]+)"', page):
+        if re.match(r"[a-z]+:", src):
+            continue
+        path = urllib.parse.unquote(src.split("?")[0])
+        used.add(path)
+        if not (ROOT / path).exists():
+            warn(f"missing {'embedded page' if tag == 'iframe' else 'media'} {src}")
+    used.update(urllib.parse.unquote(h.split("?")[0]) for h in re.findall(r'(?:href|poster)="(img/[^"#]+)"', page))
+    for other in ROOT.rglob("*.html"):
+        if other != OUTPUT:
+            for ref in re.findall(r'(?:src|href|poster)="([^":#?]+)', other.read_text(encoding="utf-8", errors="ignore")):
+                target = (other.parent / urllib.parse.unquote(ref)).resolve()
+                if target.is_relative_to(ROOT):
+                    used.add(str(target.relative_to(ROOT)))
+    for file in sorted((ROOT / "img").rglob("*")) if (ROOT / "img").is_dir() else []:
+        if file.is_file() and not file.name.startswith(".") and str(file.relative_to(ROOT)) not in used:
+            warn(f"{file.relative_to(ROOT)} is not used by the page and would be published: delete it")
+    for video in re.findall(r"<video [^>]*>", page):
+        if "controls" not in video:
+            warn(f"video without controls: {video[:80]}")
     for img in re.findall(r"<img [^>]*>", page):
         if 'alt=""' in img:
             warn(f"image without alt text: {img[:80]}")
+
+
+def bust_cache(page):
+    """assets.delmai.re sends no Cache-Control: a replaced file keeps its URL and browsers show the old one."""
+    def versioned(match):
+        attr, path = match.group(1), match.group(2)
+        file = ROOT / urllib.parse.unquote(path)
+        if not file.is_file():
+            return match.group(0)
+        return f'{attr}="{path}?v={hashlib.md5(file.read_bytes()).hexdigest()[:8]}"'
+
+    return re.sub(r'(src|href|poster)="((?:img/|style\.css|theme\.css)[^"?#]*)"', versioned, page)
+
+
+def css_blocks(text):
+    blocks, depth, start = [], 0, 0
+    for i, char in enumerate(text):
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                blocks.append(text[start:i + 1].strip())
+                start = i + 1
+    return blocks
+
+
+def install_style():
+    """style.css always comes from the skill; the guide's own tokens and rules live in theme.css."""
+    skill_css = (SKILL / "style.css").read_text(encoding="utf-8")
+    local, theme = ROOT / "style.css", ROOT / "theme.css"
+    if local.exists() and not theme.exists() and local.read_text(encoding="utf-8") != skill_css:
+        known = {re.sub(r"\s+", " ", block) for block in css_blocks(skill_css)}
+        extra = [b for b in css_blocks(local.read_text(encoding="utf-8")) if re.sub(r"\s+", " ", b) not in known]
+        if extra:
+            theme.write_text("/* The project's tokens and this guide's own rules, loaded after the skill's style.css. */\n"
+                             + "\n\n".join(extra) + "\n", encoding="utf-8")
+            NOTES.append(f"migrated: {len(extra)} blocks of the guide's style.css moved to theme.css")
+    if (ROOT / "__pycache__").is_dir():
+        shutil.rmtree(ROOT / "__pycache__")
+    if (ROOT / "build.py").exists():
+        (ROOT / "build.py").unlink()
+        NOTES.append("migrated: the guide's own build.py removed, it is now built from the skill")
+    local.write_text(skill_css, encoding="utf-8")
 
 
 def private_repo_urls(urls, repo, sha):
@@ -655,7 +752,7 @@ def proof_comment(repo, pr):
     comments = [comment for page in json.loads(result.stdout) for comment in page]
     proofs = [c for c in comments if PROOF_MARKER in c["body"] or c["body"].lstrip().startswith("Proof at ")]
     if not proofs:
-        warn(f"no proof comment on PR #{pr} yet: rebuild once pr-proof posted it, so the Proofs tab shows it")
+        NOTES.append(f"no proof comment on PR #{pr} yet: rebuild once pr-proof posted it, so the Proofs tab shows it")
         return None
     return proofs[-1]
 
@@ -693,10 +790,14 @@ def proof_tab(meta, labels):
              "rerun pr-proof on the head, or bump `sha`")
     body = re.sub(r'\sdata-canonical-src="[^"]*"', "", comment["body_html"])
     body = re.sub(r"<p[^>]*>Review guide:.*?</p>\s*", "", body, flags=re.S)
+    body = body.replace('alt=""', f'alt="{labels["proofs"]}"')
     local = {}
     for url in sorted(set(PROOF_MEDIA.findall(body))):
         local[url] = download_media(url)
     body = PROOF_MEDIA.sub(lambda m: local.get(m.group(0)) or m.group(0), body)
+    for stale in sorted((ROOT / "img" / "proofs").glob("*")):
+        if f"img/proofs/{stale.name}" not in local.values():
+            stale.unlink()
     sha = (proof_sha.group(1) if proof_sha else meta["sha"])[:9]
     intro = labels["proof_intro"].format(url=html.escape(comment["html_url"]), sha=sha)
     intro = re.sub(r"\[(.+?)\]\((.+?)\)", r'<a href="\2">\1</a>', intro)
@@ -720,6 +821,9 @@ def with_subtabs(content, taken):
 
 
 def main():
+    if not SOURCE.exists():
+        sys.exit(f"no GUIDE.md in {ROOT}: python3 build.py <guide dir>")
+    install_style()
     raw = SOURCE.read_text(encoding="utf-8")
     meta, body = front_matter(raw)
     offset = raw[: len(raw) - len(body)].count("\n") + 1
@@ -763,6 +867,7 @@ def main():
 <meta name="robots" content="noindex">
 <title>{html.escape(meta["title"])}</title>
 <link rel="stylesheet" href="style.css">
+{'<link rel="stylesheet" href="theme.css">' if (ROOT / "theme.css").exists() else ""}
 </head>
 <body>
 <main class="container">
@@ -775,13 +880,17 @@ def main():
 </body>
 </html>
 """
+    page = bust_cache(page)
     check_output(page)
     if "--check-urls" in sys.argv:
         check_urls(page, meta["repo"], meta["sha"])
     OUTPUT.write_text(page, encoding="utf-8")
+    for message in NOTES:
+        print(f"note: {message}", file=sys.stderr)
     for message in WARNINGS:
         print(f"warning: {message}", file=sys.stderr)
     print(f"{len(panels)} tabs, {links.count} pinned links, {len(WARNINGS)} warnings")
+    sys.exit(1 if WARNINGS else 0)
 
 
 if __name__ == "__main__":

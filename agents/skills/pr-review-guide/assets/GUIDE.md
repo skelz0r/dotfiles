@@ -10,8 +10,8 @@ checkout: <chemin absolu du clone ou du worktree>
 
 <!--
 Source unique du guide : on itère ici, jamais dans index.html.
-  python3 build.py               # zéro warning attendu
-  python3 build.py --check-urls  # avant de publier
+  python3 <skill>/assets/build.py .               # sort en 1 au moindre warning
+  python3 <skill>/assets/build.py . --check-urls  # avant de publier
 Les commentaires HTML comme celui-ci ne sont pas publiés.
 L'onglet Preuves n'est pas écrit ici : build.py le génère depuis le
 commentaire pr-proof de la PR (`pr` requis), médias téléchargés dans img/proofs/.

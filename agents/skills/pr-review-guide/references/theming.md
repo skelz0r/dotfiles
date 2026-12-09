@@ -1,7 +1,8 @@
 # Theming from the project's visual identity
 
 Find the identity as described in the `static-page` skill, then set the
-tokens at the top of `style.css`. The components (tabs, tables, callouts,
+tokens in a `:root { … }` block of the guide's `theme.css`, loaded after
+the skill's `style.css`; rules of the guide's own go there too. The components (tabs, tables, callouts,
 badges) are drawn by `style.css` itself, after the project's design
 system.
 
