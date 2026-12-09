@@ -82,6 +82,21 @@ backup_files() {
   assert_equal "$(backup_files)" ""
 }
 
+@test "the Superdocu Claude account shares the global config, never its login" {
+  mkdir -p "$HOME/.claude/hooks" "$HOME/.claude/agents"
+  echo '{}' > "$HOME/.claude/settings.json"
+  echo '{"oauthAccount":"global"}' > "$HOME/.claude/.claude.json"
+
+  run install
+  assert_equal "$status" 0
+
+  local shared
+  for shared in CLAUDE.md skills hooks agents commands statusline-command.sh settings.json; do
+    assert_equal "$(readlink "$HOME/.claude-superdocu/$shared")" "$HOME/.claude/$shared"
+  done
+  assert_missing "$HOME/.claude-superdocu/.claude.json" "$HOME/.claude-superdocu/projects"
+}
+
 @test "install never writes inside the repository" {
   local before
   before="$(cd "$REPO_ROOT" && git status --porcelain)"

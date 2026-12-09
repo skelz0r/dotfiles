@@ -278,6 +278,19 @@ safe_symlink "$HOME/.agents/skills" "$HOME/.claude/skills"
 safe_symlink "$DOTFILES_DIR/agents/skill-lock.json" "$HOME/.agents/.skill-lock.json"
 success "Agents skills installed"
 
+# Step 6c bis: Superdocu Claude account (dclaude sets CLAUDE_CONFIG_DIR
+# under ~/work/superdocu*): shares the global config, keeps its own login
+log "Linking the Superdocu Claude account to the global config..."
+ensure_dir "$HOME/.claude-superdocu"
+for shared in CLAUDE.md skills hooks agents commands statusline-command.sh settings.json; do
+  if [[ -e "$HOME/.claude/$shared" || -L "$HOME/.claude/$shared" ]]; then
+    safe_symlink "$HOME/.claude/$shared" "$HOME/.claude-superdocu/$shared"
+  else
+    log "No $HOME/.claude/$shared yet, $HOME/.claude-superdocu/$shared not linked"
+  fi
+done
+success "Superdocu Claude account linked"
+
 # Step 6d: Third-party skills locked in agents/skill-lock.json, installed
 # only when missing: updates stay a reviewed `npx skills update`
 if command -v npx &> /dev/null && command -v jq &> /dev/null; then
