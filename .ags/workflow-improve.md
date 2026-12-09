@@ -48,7 +48,8 @@ this week: say so in the digest description and stop there. For each:
    - `bin/workflow-metrics show <topic>` on two or three of its example
      topics;
    - read the part of their transcripts behind the number, locally
-     (`~/.claude/projects/<cwd with / and . as ->/<session>.jsonl`,
+     (`~/.claude/projects/<cwd with / and . as ->/<session>.jsonl`, or
+     `~/.claude-superdocu/projects/…` for a Superdocu topic,
      with `jq` on the tool calls of the step): which commands wait,
      fail, poll or get repeated, and why;
    - read the `SKILL.md`, script or project file that makes the

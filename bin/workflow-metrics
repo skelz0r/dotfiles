@@ -22,7 +22,8 @@ end
 
 module WorkflowMetrics
   HOME = Dir.home
-  PROJECTS_DIR = ENV.fetch('WORKFLOW_METRICS_CLAUDE_DIR', File.join(HOME, '.claude', 'projects'))
+  PROJECTS_DIRS = ENV['WORKFLOW_METRICS_CLAUDE_DIR']&.then { |dir| [dir] } ||
+                  Dir[File.join(HOME, '.claude{,-*}', 'projects')].sort
   CODEX_DIR = ENV.fetch('WORKFLOW_METRICS_CODEX_DIR', File.join(HOME, '.codex', 'sessions'))
   STATE_DIR = ENV.fetch('WORKFLOW_METRICS_STATE_DIR', File.join(HOME, '.local', 'state', 'workflow-metrics'))
   CI_SLOT_HISTORY = ENV.fetch('WORKFLOW_METRICS_CI_SLOT_HISTORY',
@@ -308,7 +309,7 @@ module WorkflowMetrics
   end
 
   def session_files
-    Dir[File.join(PROJECTS_DIR, '*', '*.jsonl')]
+    PROJECTS_DIRS.flat_map { |dir| Dir[File.join(dir, '*', '*.jsonl')] }
   end
 
   def codex_runs

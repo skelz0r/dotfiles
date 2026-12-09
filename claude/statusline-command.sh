@@ -62,11 +62,19 @@ ccusage_release_orphan_lock() {
   fi
 }
 
+ccusage_config_dirs() {
+  local dirs=() dir
+  for dir in "$HOME/.claude" "$HOME"/.claude-*; do
+    [[ -d "$dir/projects" ]] && dirs+=("$dir")
+  done
+  (IFS=,; printf '%s' "${dirs[*]-}")
+}
+
 ccusage_refresh_cache() {
   tmp_file=""
   trap 'rmdir "$CCUSAGE_LOCK_DIR" 2>/dev/null; rm -f "${tmp_file:-}"' EXIT
   tmp_file=$(mktemp "$CCUSAGE_CACHE_DIR/ccusage-today.XXXXXX")
-  if ccusage claude daily --since "$(date +%Y%m%d)" --json >"$tmp_file" && jq -e '.daily' "$tmp_file" >/dev/null; then
+  if CLAUDE_CONFIG_DIR="$(ccusage_config_dirs)" ccusage claude daily --since "$(date +%Y%m%d)" --json >"$tmp_file" && jq -e '.daily' "$tmp_file" >/dev/null; then
     mv "$tmp_file" "$CCUSAGE_CACHE_FILE"
   fi
 }
