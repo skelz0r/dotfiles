@@ -4,15 +4,16 @@ Read from step 6 of `SKILL.md`, once the user asked for the page.
 
 ## Build
 
-Built with the assets of the `pr-review-guide` skill (`build.py`,
-`style.css`, both in its `assets/`) and the skeleton `assets/GUIDE.md` of
-this skill. Read `static-page` first for where files live, theming and
+Built by the `pr-review-guide` skill's `assets/build.py`, run from the
+skill on the page's directory (it copies its `style.css` there, tokens go
+in `theme.css`), from the skeleton `assets/GUIDE.md` of this skill, whose
+`type: design-review` skips the guide's priorities block and Proofs tab. Read `static-page` first for where files live, theming and
 checks. Slug: `<project>-pr-<n>-review`.
 
 ```bash
 mkdir -p ~/share/<slug>
-cp <pr-review-guide>/assets/{build.py,style.css} ~/share/<slug>/
 cp <this skill>/assets/GUIDE.md ~/share/<slug>/
+python3 <pr-review-guide>/assets/build.py ~/share/<slug>
 ln -s ~/share/<slug> <repo>/sandbox/<slug>
 ```
 
@@ -65,7 +66,7 @@ Build to zero warnings, look at every tab and one sub-tab reached by
 ## Publish
 
 As described in `static-page`, into the `<slug>-<suffix>` folder it
-records, with `--except build.py --except GUIDE.md`.
+records, with `--except GUIDE.md --except __pycache__`.
 
 Access follows the repository, without asking:
 

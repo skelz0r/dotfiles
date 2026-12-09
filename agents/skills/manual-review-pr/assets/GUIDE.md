@@ -6,12 +6,13 @@ repo: <owner>/<repo>
 sha: <40 caractères, tête de la PR au moment de la revue>
 pr: <n>
 checkout: <chemin absolu du clone>
+type: design-review
 ---
 
 <!--
 Source unique : on itère ici, jamais dans index.html.
-  python3 build.py
-  python3 build.py --check-urls
+  python3 <pr-review-guide>/assets/build.py .
+  python3 <pr-review-guide>/assets/build.py . --check-urls
 -->
 
 La [PR #<n>](pr:) <ce qu'elle apporte, en une phrase>. Cette page ne relit
