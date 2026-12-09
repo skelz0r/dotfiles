@@ -110,7 +110,7 @@ After each push or re-run, watch in the background:
 
 ```bash
 gh run list -R <owner/name> --branch <branch> --commit <sha> --json databaseId,status,conclusion
-gh run watch <id> -R <owner/name> --exit-status
+gh run watch <id> -R <owner/name> --interval 30 --exit-status
 ```
 
 Green: post the item `done` (`unread` when the cause is worth reading:
