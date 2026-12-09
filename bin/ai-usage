@@ -257,7 +257,7 @@ render_source() {
     if [[ -z "$left" ]]; then
       reset_text=""
     elif (( left <= 0 )); then
-      reset_text="${DIM}fenêtre réinitialisée depuis${RESET}"
+      reset_text="${DIM}fenêtre réinitialisée${RESET}"
       expected=""
     else
       reset_text="reset dans $(human_duration "$left")"
