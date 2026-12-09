@@ -28,7 +28,7 @@ esac"
 }
 
 teardown() {
-  pkill -f "$BATS_TEST_TMPDIR" 2> /dev/null || true
+  pkill -f "$BATS_TEST_TMPDIR/" 2> /dev/null || true
 }
 
 request() {
