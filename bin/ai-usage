@@ -147,16 +147,20 @@ fetch_antigravity() {
     ]} | select(.windows | length > 0)' "$raw" 2>/dev/null || { echo "réponse illisible" >&2; return 1; }
 }
 
+fetch_by_source() {
+  case "$1" in
+    claude-*) fetch_claude "$1" "$2" ;;
+    codex) fetch_codex "$2" ;;
+    antigravity) fetch_antigravity "$2" ;;
+  esac
+}
+
 fetch_source() {
   local source="$1" raw fetched normalized error
   raw="$(mktemp "$CACHE_DIR/.$source.raw.XXXXXX")"
   fetched="$(mktemp "$CACHE_DIR/.$source.fetched.XXXXXX")"
   normalized="$(mktemp "$CACHE_DIR/.$source.json.XXXXXX")"
-  error="$(case "$source" in
-    claude-*) fetch_claude "$source" "$raw" ;;
-    codex) fetch_codex "$raw" ;;
-    antigravity) fetch_antigravity "$raw" ;;
-  esac 2>&1 > "$fetched" || true)"
+  error="$(fetch_by_source "$source" "$raw" 2>&1 > "$fetched" || true)"
   if jq -e '.windows' "$fetched" > /dev/null 2>&1; then
     jq --argjson fetched_at "$(now)" '. + {fetched_at: $fetched_at}' "$fetched" > "$normalized"
     mv "$normalized" "$CACHE_DIR/$source.json"

@@ -81,3 +81,11 @@ curl_count() {
   run grep -r "$TOKEN" "$CACHE"
   assert_equal "$status" "1"
 }
+
+@test "a refresh run by the macOS system bash, as launchd does, still writes the cache" {
+  [[ -x /bin/bash ]] || skip "no /bin/bash"
+  /bin/bash "$AI_USAGE" refresh
+  run "$AI_USAGE" show
+  assert_contains "$output" "42 %"
+  assert_equal "$(find "$CACHE" -name '.*' -type f | wc -l | tr -d ' ')" "0"
+}
