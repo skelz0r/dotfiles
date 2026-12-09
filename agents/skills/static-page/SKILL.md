@@ -45,7 +45,7 @@ other page, follow this skill directly:
 
 ```bash
 mkdir -p ~/share/<slug>
-cp <skill>/assets/<files> ~/share/<slug>/   # when a page skill provides them
+cp <skill>/assets/<files> ~/share/<slug>/   # when a page skill provides them (pr-review-guide: its build.py runs from the skill)
 ln -s ~/share/<slug> <working-dir>/<gitignored-dir>/<name>
 ```
 
@@ -74,7 +74,8 @@ Look, in this order, and stop at the first conclusive source:
 
 Nothing conclusive: ask the user for a primary color, or keep the neutral
 defaults of the page skill's `style.css`. Then set the tokens at the top
-of `style.css` following the page skill's token table, keep the semantic
+of `style.css` (`theme.css` for pr-review-guide, whose `style.css` is
+overwritten at each build) following the page skill's token table, keep the semantic
 colors (info, good, warning) unless they clash with the primary so they
 read the same across projects, and check the contrast of text on the
 primary (WCAG AA, 4.5:1). Marianne and other project fonts are not
