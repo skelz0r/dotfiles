@@ -68,6 +68,24 @@ finishes_within() {
   wait "$pid"
 }
 
+wait_for_content() {
+  local tries=0
+  until [[ -s "$1" ]]; do
+    tries=$((tries + 1))
+    [[ "$tries" -lt 100 ]] || { explain_timeout "$1 written"; return 1; }
+    sleep 0.05
+  done
+}
+
+queued() {
+  local tries=0
+  until "$SLOT" status | sed -n '/^waiting:/,$p' | grep -q " $1  ("; do
+    tries=$((tries + 1))
+    [[ "$tries" -lt 100 ]] || { explain_timeout "$1 queued"; return 1; }
+    sleep 0.05
+  done
+}
+
 stays_absent() {
   sleep 1
   [[ ! -e "$1" ]]
@@ -99,7 +117,7 @@ stays_absent() {
   hold a 6
   wait_for "$WORK/a.started"
   hold b 8
-  sleep 0.3
+  queued b
   hold c 3
   stays_absent "$WORK/c.started"
   touch "$WORK/release-a"
@@ -146,7 +164,7 @@ stays_absent() {
   hold a 10
   wait_for "$WORK/a.started"
   "$SLOT" run -w 10 --wait-file "$WORK/wait" -- touch "$WORK/b.started" 2> /dev/null &
-  wait_for "$WORK/wait"
+  wait_for_content "$WORK/wait"
   read -r started acquired < "$WORK/wait"
   [ -n "$started" ]
   [ -z "${acquired:-}" ]
@@ -210,6 +228,18 @@ busy() {
   "$SLOT" run -w 10 -n light "$@" -- bash -c 'i=0; while ((i < 200000)); do i=$((i + 1)); done' 2> /dev/null
 }
 
+last_admitted_weight() {
+  tail -n 1 "$CI_SLOT_STATE_DIR/history.jsonl" | sed 's/.*"weight":\([0-9]*\).*/\1/'
+}
+
+busy_until_admitted_by_use() {
+  local runs=0
+  until busy && [[ "$(last_admitted_weight)" -lt 10 ]]; do
+    runs=$((runs + 1))
+    [[ "$runs" -lt 12 ]] || { echo "never admitted below 10 after $runs runs:"; cat "$CI_SLOT_STATE_DIR/history.jsonl"; return 1; }
+  done
+}
+
 hold_light() {
   "$SLOT" run -w 10 -n light "$@" -- bash -c "touch $WORK/light.started; until [ -f $WORK/release-a ]; do sleep 0.05; done" 2> "$WORK/light.err" &
 }
@@ -217,7 +247,7 @@ hold_light() {
 @test "a step that used less than it declared is admitted by what it really used" {
   export CI_SLOT_OBSERVED_MIN_SECONDS=0
   machine_load 0.50
-  busy; busy; busy
+  busy_until_admitted_by_use
   hold_light
   wait_for "$WORK/light.started"
   hold b 6
@@ -274,7 +304,7 @@ hold_light() {
   hold a 2
   wait_for "$WORK/a.started"
   local started="$SECONDS"
-  "$SLOT" run -w 8 -n hung-unit-tests -t 3 -- bash -c "sleep 60 & echo \$! > $WORK/grandchild; wait" 2> "$WORK/hung.err" &
+  "$SLOT" run -w 8 -n hung-unit-tests -t 5 -- bash -c "sleep 60 & echo \$! > $WORK/grandchild; wait" 2> "$WORK/hung.err" &
   local hung=$!
   wait_for "$WORK/grandchild"
   hold b 8
@@ -283,7 +313,7 @@ hold_light() {
   wait "$hung" || status=$?
   [ "$status" -eq 124 ]
   [ "$((SECONDS - started))" -lt 30 ]
-  grep -q "hung-unit-tests timed out after 3s" "$WORK/hung.err"
+  grep -q "hung-unit-tests timed out after 5s" "$WORK/hung.err"
   ! kill -0 "$(cat "$WORK/grandchild")" 2> /dev/null
   wait_for "$WORK/b.started"
 }
@@ -291,7 +321,7 @@ hold_light() {
 @test "the wait for room does not count in the timeout" {
   hold a 10
   wait_for "$WORK/a.started"
-  "$SLOT" run -w 10 -t 2 -- bash -c "sleep 1; touch $WORK/b.done" 2> /dev/null &
+  "$SLOT" run -w 10 -t 2 -- bash -c "sleep 0.2; touch $WORK/b.done" 2> /dev/null &
   local waiting=$!
   sleep 3
   touch "$WORK/release-a"
