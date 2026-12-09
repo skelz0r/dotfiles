@@ -55,3 +55,11 @@ key = "prefix+a"
 type = "plugin_action"
 command = "skelz0r.space-agents.toggle"
 description = "toggle space agents"
+
+[[keys.command]]
+key = "prefix+u"
+type = "popup"
+command = "$HOME/dotfiles/bin/ai-usage popup"
+description = "usage des abonnements IA"
+width = 108
+height = 24
