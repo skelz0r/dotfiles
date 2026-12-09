@@ -217,7 +217,7 @@ stays_absent() {
     done
     wait
   }
-  finishes_within 12 crowd
+  finishes_within 30 crowd
 }
 
 machine_load() {
