@@ -18,7 +18,10 @@ GUIDE.md syntax, on top of CommonMark:
   front matter       title, repo (owner/name), sha (40 hex), plus optional kicker,
                      lang, pr, checkout (local clone used to verify links), footer,
                      type (`design-review` for manual-review-pr's page: no
-                     priorities block required, no Proofs tab)
+                     priorities block required, no Proofs tab), base (commit
+                     the Specification and Commits tabs start from, found
+                     from the PR otherwise), generated (comma-separated globs
+                     of the project's generated files, listed without diff)
   <!-- tab: Name --> starts a tab; what comes before the first one is the intro
   ::: priorities     required, in the intro: what the reviewer must read
                      first, as a list whose items each start with a level,
@@ -61,6 +64,13 @@ GUIDE.md syntax, on top of CommonMark:
                      {.dup} or {.none} colors a node, a nested list splits
                      into nodes side by side
 
+  ::: spec           the Specification tab's slot, filled from git and Prism
+                     (pr_tabs.py, spec_tree.rb); what it holds replaces the
+                     generated commands that run the specs
+  ::: commits        the Commits tab's slot, filled from git log base..sha;
+                     holds a list, one item per commit to point at:
+                     `sha7` then what to look at, [survol]{.skim} to badge it
+
 Proofs tab, never written by hand: with `pr` set, the build fetches the
 PR's proof comment (pr-proof skill, `<!-- pr-proof -->` or "Proof at"),
 downloads its captures and videos into img/proofs/ (links into a private
@@ -95,6 +105,7 @@ sys.path.insert(0, str(ROOT))
 sys.dont_write_bytecode = True
 
 import diagrams  # noqa: E402
+import pr_tabs  # noqa: E402
 
 LABELS = {
     "fr": {"risks": ["critique", "important", "à valider"], "tabs": "Sections du guide", "footer": "Guide de revue — liens figés sur le commit {sha}.",
@@ -579,7 +590,7 @@ def check_sources(body, offset):
         table = []
 
 
-def check_output(page):
+def check_output(page, authored):
     ids = re.findall(r'\sid="([^"]+)"', page)
     for duplicate in sorted({i for i in ids if ids.count(i) > 1}):
         warn(f"duplicate id #{duplicate}")
@@ -589,7 +600,7 @@ def check_output(page):
             warn(f"link to #{target}, which no element carries")
     for leftover in sorted(set(re.findall(r'(?:href|src)="((?:gh|tree|commit|pr):[^"]*)"', page))):
         warn(f"unresolved link {leftover}")
-    text = re.sub(r"<(pre|code)[^>]*>.*?</\1>", "", page, flags=re.S)
+    text = re.sub(r"<(pre|code)[^>]*>.*?</\1>", "", authored, flags=re.S)
     for leftover in sorted(set(re.findall(r"^<p>(:::.*?)(?:<|$)", text, flags=re.M))):
         warn(f"fenced div rendered as text: {leftover} (variants go in braces: ::: {{.callout .warning}})")
     for leftover in sorted(set(re.findall(r"\[[^\]<>]+\]\[[^\]<>]*\]", text))):
@@ -716,8 +727,12 @@ def private_repo_urls(urls, repo, sha):
     return own
 
 
-def check_urls(page, repo, sha):
+def check_urls(page, repo, sha, derived=()):
+    """Links the Commits and Specification tabs derive from git objects are not fetched one by one: only the head commit."""
     urls = {html.unescape(u).split("#")[0] for u in re.findall(r'(?:href|src)="(https?://[^"]+)"', page)}
+    urls = urls - set(derived)
+    if derived:
+        urls.add(f"https://github.com/{repo}/commit/{sha}")
     for url in sorted(urls - private_repo_urls(urls, repo, sha)):
         status = None
         for method in ("HEAD", "GET"):
@@ -781,6 +796,78 @@ SCRIPT = """<script>
   }
   window.addEventListener('hashchange', fromHash);
   fromHash();
+})();
+(function () {
+  [].forEach.call(document.querySelectorAll('.spec-tab'), function (tab) {
+    var chips = [].slice.call(tab.querySelectorAll('.chip[data-f]'));
+    chips.forEach(function (chip) {
+      chip.addEventListener('click', function () {
+        var filter = chip.getAttribute('data-f');
+        chips.forEach(function (c) { c.setAttribute('aria-pressed', c === chip ? 'true' : 'false'); });
+        [].forEach.call(tab.querySelectorAll('.ex'), function (ex) {
+          ex.hidden = filter !== 'all' && ex.getAttribute('data-s') !== filter;
+        });
+        [].slice.call(tab.querySelectorAll('.grp')).reverse().forEach(function (group) {
+          group.hidden = !group.querySelector('.ex:not([hidden])');
+        });
+        [].forEach.call(tab.querySelectorAll('.spec-file'), function (file) {
+          file.hidden = filter !== 'all' && !file.querySelector('.ex:not([hidden])');
+        });
+      });
+    });
+  });
+})();
+(function () {
+  var tab = document.querySelector('.commits-tab');
+  if (!tab) return;
+  var commits = [].slice.call(tab.querySelectorAll('.commit'));
+  var current = -1;
+  var expand = tab.querySelector('.expand-all');
+  var expandLabel = expand.textContent;
+  expand.addEventListener('click', function () {
+    var open = expand.textContent === expandLabel;
+    commits.forEach(function (c) { c.querySelector('details').open = open; });
+    expand.textContent = open ? expand.getAttribute('data-collapse') : expandLabel;
+  });
+  function focus(index) {
+    current = Math.max(0, Math.min(commits.length - 1, index));
+    commits.forEach(function (c, i) { c.classList.toggle('current', i === current); });
+    commits[current].scrollIntoView({ block: 'start' });
+  }
+  function nearest() {
+    var index = -1;
+    commits.forEach(function (c, i) { if (c.getBoundingClientRect().top <= 80) index = i; });
+    return index;
+  }
+  function openFromHash() {
+    var target = location.hash && document.getElementById(decodeURIComponent(location.hash.slice(1)));
+    if (target && target.classList.contains('commit')) {
+      target.querySelector('details').open = true;
+      current = commits.indexOf(target);
+      commits.forEach(function (c, i) { c.classList.toggle('current', i === current); });
+      target.scrollIntoView({ block: 'start' });
+    }
+  }
+  window.addEventListener('hashchange', openFromHash);
+  openFromHash();
+  document.addEventListener('keydown', function (e) {
+    if (e.metaKey || e.ctrlKey || e.altKey || e.defaultPrevented) return;
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || e.target.isContentEditable) return;
+    if (!tab.offsetParent) return;
+    if (current < 0 || Math.abs(commits[current].getBoundingClientRect().top) > window.innerHeight) current = nearest();
+    if (e.key === 'j') focus(current + 1);
+    else if (e.key === 'k') focus(current < 0 ? 0 : current - 1);
+    else if (e.key === 'o' && current >= 0) { var d = commits[current].querySelector('details'); d.open = !d.open; }
+    else if (e.key === 'd' && current >= 0) {
+      var card = commits[current].querySelector('details');
+      var files = [].slice.call(card.querySelectorAll('details.file'));
+      var open = files.some(function (f) { return !f.open; });
+      card.open = true;
+      files.forEach(function (f) { f.open = open; });
+    }
+    else return;
+    e.preventDefault();
+  });
 })();
 </script>"""
 
@@ -850,6 +937,55 @@ def proof_tab(meta, labels):
     return labels["proofs"], f'    <p class="proof-source">{intro}</p>\n    <div class="proof">\n{body}\n    </div>\n'
 
 
+DERIVED_URLS = set()
+OBSOLETE_TABS = {"garde-fous", "safety nets", "commits & tests", "commits &amp; tests"}
+
+
+def slot(content, name):
+    """The `::: commits` or `::: spec` div of a tab: (before, inner html, after), or None."""
+    match = re.search(rf'<div class="{name}">', content)
+    if not match:
+        return None
+    inner = div_content(content, match.end())
+    return content[:match.start()], inner, content[match.end() + len(inner) + len("</div>"):]
+
+
+def generated_tabs(tabs, meta, links, lang, taken):
+    """Fills the Commits and Specification tabs from git; drops the Specification tab of a project without RSpec."""
+    for name, _ in tabs:
+        if name.strip().lower() in OBSOLETE_TABS:
+            warn(f"tab « {name} » is gone from the skeleton: drop Garde-fous, replace Commits & tests by the "
+                 "Spécification and Commits tabs of assets/GUIDE.md (`::: spec` and `::: commits`)")
+    slots = [(i, kind) for i, (_, content) in enumerate(tabs) for kind in ("commits", "spec") if slot(content, kind)]
+    if not slots:
+        return tabs
+    if not links.checkout:
+        warn("the Commits and Specification tabs need `checkout`: left empty")
+        return tabs
+    repo = pr_tabs.Repo(links.checkout, meta["repo"], meta["sha"], meta.get("pr", ""), warn, NOTES)
+    if not repo.resolve_base(meta.get("base")):
+        return tabs
+    labels = pr_tabs.LABELS.get(lang, pr_tabs.LABELS["en"])
+    extra = [glob.strip() for glob in meta.get("generated", "").split(",") if glob.strip()]
+    out = []
+    for index, (name, content) in enumerate(tabs):
+        kinds = [kind for i, kind in slots if i == index]
+        for kind in kinds:
+            before, inner, after = slot(content, kind)
+            if kind == "commits":
+                generated, _ = pr_tabs.commits_tab(repo, labels, lang, inner, extra, taken)
+            else:
+                generated, _ = pr_tabs.spec_tab(repo, labels, inner, SKILL)
+            if generated is None:
+                content = None
+                break
+            DERIVED_URLS.update(html.unescape(u).split("#")[0] for u in re.findall(r'href="(https://github\.com/[^"]+)"', generated))
+            content = before + generated + after
+        if content is not None:
+            out.append((name, content))
+    return out
+
+
 def with_subtabs(content, taken):
     parts = SUBTAB_SPLIT.split(content)
     if len(parts) == 1:
@@ -894,6 +1030,7 @@ def main():
         tabs.insert(1 if tabs else 0, proofs)
 
     taken = set(re.findall(r'\sid="([^"]+)"', rendered))
+    tabs = generated_tabs(tabs, meta, links, meta.get("lang", "fr"), taken)
     panels = [(slug(name, taken), name, with_subtabs(content, taken)) for name, content in tabs]
     tab_buttons = "\n".join(
         f'    <button type="button" class="tab" role="tab" id="tab-{key}" aria-controls="{key}" '
@@ -929,9 +1066,9 @@ def main():
 </html>
 """
     page = bust_cache(page)
-    check_output(page)
+    check_output(page, rendered)
     if "--check-urls" in sys.argv:
-        check_urls(page, meta["repo"], meta["sha"])
+        check_urls(page, meta["repo"], meta["sha"], DERIVED_URLS)
     OUTPUT.write_text(page, encoding="utf-8")
     for message in NOTES:
         print(f"note: {message}", file=sys.stderr)

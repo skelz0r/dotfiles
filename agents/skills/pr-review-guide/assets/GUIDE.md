@@ -15,6 +15,9 @@ Source unique du guide : on itère ici, jamais dans index.html.
 Les commentaires HTML comme celui-ci ne sont pas publiés.
 L'onglet Preuves n'est pas écrit ici : build.py le génère depuis le
 commentaire pr-proof de la PR (`pr` requis), médias téléchargés dans img/proofs/.
+Les onglets Spécification et Commits sont générés depuis git entre la base de
+la PR et `sha` ; `base:` les force, `generated:` liste les fichiers générés du
+projet (globs séparés par des virgules), listés sans diff.
 -->
 
 La [PR #<n>](pr:) fait <N> fichiers et <N> lignes, dont l'essentiel est
@@ -278,34 +281,23 @@ Content-Type: application/json
 
 [`<fichier>`](gh:<chemin>#L<n>-L<m>) — <son rôle en une phrase>.
 
-<!-- tab: Garde-fous -->
+<!-- tab: Spécification -->
 
-## Ce qui empêche une régression
+<!-- Généré par build.py : les exemples RSpec que la PR ajoute, modifie ou
+supprime, lus avec Prism. Sans spec RSpec dans le dépôt, l'onglet disparaît.
+Le bloc ci-dessous reste vide, sauf pour remplacer les commandes de
+lancement générées. -->
 
-| Test | Échoue quand |
-| --- | --- |
-| [`<spec>`](gh:<chemin>) | <condition> |
+::: spec
+:::
 
-## Ce que voit un développeur qui se trompe
+<!-- tab: Commits -->
 
-```
-<message d'échec réel, copié de la sortie du test>
-```
+<!-- Généré par build.py depuis git log base..sha. Écrire seulement, par
+commit à signaler : son SHA court entre backticks, puis ce qu'il faut
+regarder ; [survol]{.skim} pour un commit à survoler. -->
 
-## Limites connues
-
-- <Ce que les garde-fous ne voient pas, et pourquoi.>
-
-<!-- tab: Commits & tests -->
-
-## Lire la PR commit par commit
-
-| # | Commit | À regarder |
-| --- | --- | --- |
-| 1 | [<sujet>](commit:<sha>) | <fichiers ou idée> |
-
-## Tester
-
-```bash
-<commandes exactes, dans le bon dossier>
-```
+::: commits
+- `<sha7>` <ce qu'il faut regarder, lié au code>
+- `<sha7>` [survol]{.skim} <régénération, coquille>
+:::
