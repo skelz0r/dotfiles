@@ -24,7 +24,8 @@ setup() {
   echo '[]' > "$BATS_TEST_TMPDIR/pulls"
   stub gh "case \"\$*\" in
   run\ rerun*) [[ ! -f '$BATS_TEST_TMPDIR/rerun-refused' ]] ;;
-  *events*) cat '$BATS_TEST_TMPDIR/events' ;;
+  *events*) if [[ -f '$BATS_TEST_TMPDIR/rate-limited' ]]; then echo 'gh: API rate limit exceeded for user ID 1. (HTTP 403)' >&2; exit 1; fi
+    cat '$BATS_TEST_TMPDIR/events' ;;
   *author:@me*) jq '{data: {viewer: {login: \"me\"}, search: {nodes: .}}}' '$BATS_TEST_TMPDIR/pulls' ;;
   *) jq '{data: (to_entries | map({key: \"r\\(.key)\", value: .value}) | from_entries)}' '$BATS_TEST_TMPDIR/repos' ;;
 esac"
@@ -205,4 +206,10 @@ prompt_of() {
   run_job
   wait_for_tabs 1
   assert_equal "$(tabs_created | cut -f2)" "ci-app-main"
+}
+
+@test "an exhausted GitHub rate limit skips the run instead of failing the job" {
+  touch "$BATS_TEST_TMPDIR/rate-limited"
+  run precheck
+  assert_equal "$status" 75
 }

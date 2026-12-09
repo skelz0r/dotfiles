@@ -54,7 +54,8 @@ workflow-improve:
   recoveries.tsv  REPO RED_AT GREEN_AT MINUTES: default branch back to green
 
 Exit codes: 0 something to dispatch, 1 nothing (ags skips the run),
-75 GitHub unreachable (ags skips while the outage lasts), 2 error.
+75 GitHub unreachable or rate limited (ags skips while it lasts),
+2 error.
 
 Options:
   -h, --help  Show this help message
@@ -69,7 +70,7 @@ fail() {
 fail_gh() {
   local error
   error="$(head -n 1 "$1")"
-  if grep -qiE 'HTTP (5[0-9][0-9]|429)|timeout|timed out|connection (refused|reset)|could not resolve' "$1"; then
+  if grep -qiE 'HTTP (5[0-9][0-9]|429)|rate limit|timeout|timed out|connection (refused|reset)|could not resolve' "$1"; then
     echo "GitHub unreachable: $error"
     exit 75
   fi
