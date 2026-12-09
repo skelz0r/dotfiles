@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# dclaude - Run claude without permission prompts
+# dclaude - Run claude without permission prompts, on the account of the
+# current directory
 #
 
 set -euo pipefail
@@ -10,9 +11,14 @@ usage() {
 Usage: $(basename "$0") [--brief-file FILE] [CLAUDE_ARGS...]
 
 Run claude with --dangerously-skip-permissions, forwarding every
-argument.
+argument, on the Claude account of the current directory: under
+\$HOME/work/superdocu* the Superdocu account (CLAUDE_CONFIG_DIR=
+\$HOME/.claude-superdocu), elsewhere the global one (\$HOME/.claude). A
+CLAUDE_CONFIG_DIR already set is kept.
 
 Options:
+  --config-dir       Print the config directory of the account claude
+                     would run on here, and exit
   --brief-file FILE  Start the session on the brief in FILE without
                      putting its text in the command line: it is copied
                      to a neutral temporary path and the initial prompt
@@ -26,12 +32,32 @@ Options:
 EOF
 }
 
+SUPERDOCU_CONFIG_DIR="$HOME/.claude-superdocu"
+
+config_dir_here() {
+  local here home
+  if [[ -n "${CLAUDE_CONFIG_DIR:-}" ]]; then
+    printf '%s\n' "$CLAUDE_CONFIG_DIR"
+    return
+  fi
+  here="$(pwd -P)"
+  home="$(cd "$HOME" && pwd -P)"
+  case "$here" in
+    "$home"/work/superdocu*) printf '%s\n' "$SUPERDOCU_CONFIG_DIR" ;;
+    *) printf '%s\n' "$HOME/.claude" ;;
+  esac
+}
+
 brief_file=""
 claude_args=()
 while (($#)); do
   case "$1" in
     -h | --help)
       usage
+      exit 0
+      ;;
+    --config-dir)
+      config_dir_here
       exit 0
       ;;
     --brief-file)
@@ -67,6 +93,11 @@ if [[ -n "$brief_file" ]]; then
     command_prefix="$first_word "
   fi
   claude_args+=("${command_prefix}Lis ton brief dans $brief_copy et exécute-le.")
+fi
+
+if [[ -z "${CLAUDE_CONFIG_DIR:-}" ]]; then
+  config_dir="$(config_dir_here)"
+  [[ "$config_dir" == "$HOME/.claude" ]] || export CLAUDE_CONFIG_DIR="$config_dir"
 fi
 
 exec claude --dangerously-skip-permissions ${claude_args[@]+"${claude_args[@]}"}
