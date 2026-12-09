@@ -46,6 +46,12 @@ GUIDE.md syntax, on top of CommonMark:
                      {.dup} or {.none} colors a node, a nested list splits
                      into nodes side by side
 
+Proofs tab, never written by hand: with `pr` set, the build fetches the
+PR's proof comment (pr-proof skill, `<!-- pr-proof -->` or "Proof at"),
+downloads its captures and videos into img/proofs/ (links into a private
+repository's attachments only work signed in on GitHub) and inserts it as
+the second tab. No comment yet: a warning, rebuild once pr-proof posted it.
+
 Links are resolved on pandoc's syntax tree, so code blocks and inline code
 are never touched, and the document is rendered in one pass, so every id is
 unique across tabs.
@@ -68,8 +74,10 @@ OUTPUT = ROOT / "index.html"
 
 LABELS = {
     "fr": {"tabs": "Sections du guide", "footer": "Guide de revue — liens figés sur le commit {sha}.",
+           "proofs": "Preuves", "proof_intro": "Repris du [commentaire de preuve]({url}) de la PR, au commit {sha}.",
            "on_target": "sur la cible", "above": "au-dessus", "below": "en dessous", "total": "total"},
     "en": {"tabs": "Guide sections", "footer": "Review guide — links pinned to commit {sha}.",
+           "proofs": "Proofs", "proof_intro": "Taken from the PR's [proof comment]({url}), at commit {sha}.",
            "on_target": "on target", "above": "above", "below": "below", "total": "total"},
 }
 
@@ -80,6 +88,11 @@ SUBTAB_SPLIT = re.compile(r"^<!-- subtab: (.+?) -->\s*$", re.M)
 GITHUB_URL = re.compile(r"^https?://github\.com/([^/]+/[^/]+)/(blob|tree)/([^/]+)/?(.*)$")
 ANCHOR = re.compile(r"^L(\d+)(?:C\d+)?(?:-L(\d+)(?:C\d+)?)?$")
 WARNINGS = []
+PROOF_MARKER = "<!-- pr-proof -->"
+PROOF_MEDIA = re.compile(r"https://(?:private-user-images\.githubusercontent\.com|user-images\.githubusercontent\.com"
+                         r"|github\.com/user-attachments/assets)/[^\"'\s<>]+")
+MEDIA_TYPES = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp",
+               "video/mp4": ".mp4", "video/quicktime": ".mov", "video/webm": ".webm"}
 
 
 def warn(message):
@@ -629,6 +642,67 @@ SCRIPT = """<script>
 </script>"""
 
 
+def proof_comment(repo, pr):
+    try:
+        result = subprocess.run(["gh", "api", "--paginate", "--slurp", "-H", "Accept: application/vnd.github.full+json",
+                                 f"repos/{repo}/issues/{pr}/comments"], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        warn(f"proof comment not fetched ({error}): Proofs tab left out")
+        return None
+    if result.returncode:
+        warn(f"proof comment not fetched (gh: {result.stderr.strip()[:120]}): Proofs tab left out")
+        return None
+    comments = [comment for page in json.loads(result.stdout) for comment in page]
+    proofs = [c for c in comments if PROOF_MARKER in c["body"] or c["body"].lstrip().startswith("Proof at ")]
+    if not proofs:
+        warn(f"no proof comment on PR #{pr} yet: rebuild once pr-proof posted it, so the Proofs tab shows it")
+        return None
+    return proofs[-1]
+
+
+def download_media(url):
+    key = re.search(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", url)
+    folder = ROOT / "img" / "proofs"
+    stem = key.group(0) if key else re.sub(r"\W", "", url.split("?")[0])[-40:]
+    cached = sorted(folder.glob(f"{stem}.*"))
+    if cached:
+        return f"img/proofs/{cached[0].name}"
+    try:
+        request = urllib.request.Request(html.unescape(url), headers={"User-Agent": "pr-review-guide"})
+        with urllib.request.urlopen(request, timeout=60) as response:
+            data, kind = response.read(), response.headers.get_content_type()
+    except Exception as error:
+        warn(f"proof media not downloaded ({error}): {url.split('?')[0]}")
+        return None
+    suffix = MEDIA_TYPES.get(kind) or pathlib.Path(urllib.parse.urlparse(url).path).suffix or ".bin"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{stem}{suffix}").write_bytes(data)
+    return f"img/proofs/{stem}{suffix}"
+
+
+def proof_tab(meta, labels):
+    """The PR's proof comment as rendered by GitHub, its media made local."""
+    if not meta.get("pr"):
+        return None
+    comment = proof_comment(meta["repo"], meta["pr"])
+    if not comment:
+        return None
+    proof_sha = re.search(r"/commit/([0-9a-f]{40})", comment["body"]) or re.search(r"Proof at ([0-9a-f]{7,40})", comment["body"])
+    if proof_sha and not meta["sha"].startswith(proof_sha.group(1)[:7]):
+        warn(f"proof comment is at {proof_sha.group(1)[:9]}, guide at {meta['sha'][:9]}: "
+             "rerun pr-proof on the head, or bump `sha`")
+    body = re.sub(r'\sdata-canonical-src="[^"]*"', "", comment["body_html"])
+    body = re.sub(r"<p[^>]*>Review guide:.*?</p>\s*", "", body, flags=re.S)
+    local = {}
+    for url in sorted(set(PROOF_MEDIA.findall(body))):
+        local[url] = download_media(url)
+    body = PROOF_MEDIA.sub(lambda m: local.get(m.group(0)) or m.group(0), body)
+    sha = (proof_sha.group(1) if proof_sha else meta["sha"])[:9]
+    intro = labels["proof_intro"].format(url=html.escape(comment["html_url"]), sha=sha)
+    intro = re.sub(r"\[(.+?)\]\((.+?)\)", r'<a href="\2">\1</a>', intro)
+    return labels["proofs"], f'    <p class="proof-source">{intro}</p>\n    <div class="proof">\n{body}\n    </div>\n'
+
+
 def with_subtabs(content, taken):
     parts = SUBTAB_SPLIT.split(content)
     if len(parts) == 1:
@@ -662,6 +736,10 @@ def main():
     parts = re.split(r"^<!-- tab: (.+?) -->\s*$", rendered, flags=re.M)
     intro, tabs = parts[0], list(zip(parts[1::2], parts[2::2]))
     intro = intro.replace("<p>", '<p class="lede">', 1)
+
+    proofs = proof_tab(meta, labels)
+    if proofs:
+        tabs.insert(1 if tabs else 0, proofs)
 
     taken = set(re.findall(r'\sid="([^"]+)"', rendered))
     panels = [(slug(name, taken), name, with_subtabs(content, taken)) for name, content in tabs]

@@ -161,6 +161,10 @@ URL of the local environment.
 
 ## Screenshots
 
+The media of the proof comment already reach the guide through the Proofs
+tab (`build.py`): capture only what it does not show, such as the screen
+of an end-to-end step.
+
 Start from the end-to-end tests the PR touches when the project can
 capture them (`bin/qa` with `QA_SCREENSHOTS=1`, see the project's
 `verify-<app>` skill, or `create-verify-skill` to set one up): each test

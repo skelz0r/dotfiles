@@ -150,6 +150,13 @@ commit and the length cap, then:
 Read the comment back (`gh pr view <pr> --comments`): no local path
 left, media rendered.
 
+With a review guide, rebuild it (`python3 build.py` in its directory) and
+republish it to the same folder: its Proofs tab is generated from this
+comment and its media, so a guide published before the comment shows
+none, or an older one. The build warns when the comment is at another
+commit than the guide. Keep the first line `Proof at [<sha9>](<commit
+url>)` and media referenced in the body: the guide parses both.
+
 ## 5. Record in navette
 
 Once the comment is posted or rewritten, record the proof on the
