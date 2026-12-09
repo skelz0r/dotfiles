@@ -253,6 +253,6 @@ nmap <silent> gd <Plug>(coc-definition)
 nmap <silent> gi <Plug>(coc-implementation)
 nmap <silent> gr <Plug>(coc-references)
 
-autocmd BufWritePre *.rb :call CocAction('format')
+autocmd BufWritePre *.rb if CocHasProvider('format') | call CocAction('format') | endif
 
 hi CocFloating ctermbg=255 ctermfg=black
