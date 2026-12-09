@@ -206,6 +206,26 @@ safe_symlink "$DOTFILES_DIR/config/coc-settings.json" "$HOME/.config/nvim/coc-se
 ensure_dir "$HOME/.config/herdr"
 safe_symlink "$DOTFILES_DIR/config/herdr/config.toml" "$HOME/.config/herdr/config.toml"
 
+# AI usage: refresh agent of the login session and SwiftBar plugin
+if [[ "$(uname)" == "Darwin" ]]; then
+  AI_USAGE_AGENT="com.skelz0r.ai-usage-refresh"
+  AI_USAGE_AGENT_PLIST="$HOME/Library/LaunchAgents/$AI_USAGE_AGENT.plist"
+  if ! cmp -s "$DOTFILES_DIR/config/launchd/$AI_USAGE_AGENT.plist" "$AI_USAGE_AGENT_PLIST"; then
+    if ! dry "install LaunchAgent $AI_USAGE_AGENT"; then
+      mkdir -p "$HOME/Library/LaunchAgents"
+      cp "$DOTFILES_DIR/config/launchd/$AI_USAGE_AGENT.plist" "$AI_USAGE_AGENT_PLIST"
+      launchctl bootout "gui/$(id -u)/$AI_USAGE_AGENT" 2>/dev/null || true
+      launchctl bootstrap "gui/$(id -u)" "$AI_USAGE_AGENT_PLIST" || warn "LaunchAgent $AI_USAGE_AGENT installed, loaded at next login"
+    fi
+  fi
+  SWIFTBAR_PLUGINS="$(defaults read com.ameba.SwiftBar PluginDirectory 2>/dev/null || true)"
+  if [[ -n "$SWIFTBAR_PLUGINS" && -d "$SWIFTBAR_PLUGINS" ]]; then
+    safe_symlink "$DOTFILES_DIR/config/swiftbar/ai-usage.5m.sh" "$SWIFTBAR_PLUGINS/ai-usage.5m.sh"
+  else
+    log "No SwiftBar plugin folder, skipping the ai-usage plugin"
+  fi
+fi
+
 # Create init.vim to source vimrc
 NVIM_INIT="$HOME/.config/nvim/init.vim"
 if [[ ! -f "$NVIM_INIT" ]]; then

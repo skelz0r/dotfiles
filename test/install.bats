@@ -8,6 +8,8 @@ setup() {
   stub sudo
   stub gpgconf
   stub syncthing
+  stub launchctl
+  stub defaults 'exit 1'
   stub npx 'mkdir -p "$HOME/.agents/skills/${*: -5:1}"'
   stub git 'if [[ "$1" == clone ]]; then mkdir -p "${!#}"; exit 0; fi
 exec /usr/bin/git "$@"'

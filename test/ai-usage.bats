@@ -19,6 +19,7 @@ setup() {
   stub curl 'out=""; while [[ $# -gt 0 ]]; do [[ "$1" == "-o" ]] && out="$2"; shift; done; cat > /dev/null; printf "%s" "$CURL_BODY" > "$out"; printf "%s" "${CURL_CODE:-200}"'
   stub codexbar 'exit 1'
   stub agy 'exit 1'
+  stub launchctl
   export CURL_BODY="$USAGE_BODY"
   export CACHE="$HOME/.cache/ai-usage"
   AI_USAGE="$REPO_ROOT/bin/ai-usage"
@@ -88,4 +89,39 @@ curl_count() {
   run "$AI_USAGE" show
   assert_contains "$output" "42 %"
   assert_equal "$(find "$CACHE" -name '.*' -type f | wc -l | tr -d ' ')" "0"
+}
+
+@test "swiftbar prints the worst share used as title, then one menu line per window" {
+  "$AI_USAGE" refresh
+  run "$AI_USAGE" swiftbar
+  assert_equal "$status" "0"
+  assert_equal "${lines[0]}" "42 % | sfimage=gauge.medium"
+  assert_equal "${lines[1]}" "---"
+  assert_contains "$output" "Claude perso · à l'instant | size=13"
+  assert_contains "$output" "Session 5 h"
+  assert_contains "$output" "42 %  reset dans"
+  assert_contains "$output" "| font=Menlo size=12 color="
+  assert_contains "$output" "Relire le cache | refresh=true"
+}
+
+@test "swiftbar never fetches itself: over ssh the keychain is locked, the login session agent refreshes" {
+  run "$AI_USAGE" swiftbar
+  assert_equal "$(curl_count)" "0"
+  assert_equal "$(stub_calls security)" ""
+  assert_contains "$(stub_calls launchctl)" "kickstart gui/$(id -u)/com.skelz0r.ai-usage-refresh"
+}
+
+@test "swiftbar says the refresh agent is missing instead of failing" {
+  stub launchctl 'exit 113'
+  run "$AI_USAGE" swiftbar
+  assert_equal "$status" "0"
+  assert_equal "${lines[0]}" "IA ? | sfimage=gauge.medium"
+  assert_contains "$output" "Agent com.skelz0r.ai-usage-refresh absent"
+}
+
+@test "an error containing a pipe cannot inject SwiftBar parameters" {
+  mkdir -p "$CACHE"
+  echo "boom | bash=/bin/rm" > "$CACHE/codex.error"
+  run "$AI_USAGE" swiftbar
+  assert_not_contains "$output" "| bash="
 }

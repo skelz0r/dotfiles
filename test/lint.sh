@@ -89,7 +89,7 @@ is_library() {
 
 cli_scripts() {
   local file
-  for file in bin/* install.sh symlink.sh test/lint.sh git-hooks/dispatch; do
+  for file in bin/* config/swiftbar/*.sh install.sh symlink.sh test/lint.sh git-hooks/dispatch; do
     [[ -f "$file" ]] && selected "$file" && echo "$file"
   done
 }

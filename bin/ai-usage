@@ -8,6 +8,8 @@ CACHE_DIR="${AI_USAGE_CACHE_DIR:-$HOME/.cache/ai-usage}"
 MIN_INTERVAL=300
 USAGE_URL="https://api.anthropic.com/api/oauth/usage"
 SOURCES=(claude-perso claude-superdocu codex antigravity)
+REFRESH_AGENT="com.skelz0r.ai-usage-refresh"
+STALE_AFTER=900
 
 RED=$'\e[31m'
 GREEN=$'\e[32m'
@@ -19,7 +21,7 @@ RESET=$'\e[0m'
 
 usage() {
   cat << EOF
-Usage: $(basename "$0") [popup|show|refresh]
+Usage: $(basename "$0") [popup|show|refresh|swiftbar]
 
 Show how much of each AI subscription is used: Claude perso
 (\$HOME/.claude), Claude Superdocu (\$HOME/.claude-superdocu), Codex
@@ -31,6 +33,11 @@ Commands:
             redraw until q or Escape (default on a terminal)
   show      Print the cached usage once (default otherwise)
   refresh   Fetch every source not fetched in the last 5 minutes
+  swiftbar  Print the cached usage in the SwiftBar (and xbar) plugin
+            format and refresh stale sources in the background through
+            the $REFRESH_AGENT LaunchAgent: over ssh
+            the keychain is locked, only a process of the login session
+            reads the Claude tokens
 
 Each source is called at most once every 5 minutes, failed calls
 included: the Claude usage API answers 429 when called more often. The
@@ -241,8 +248,13 @@ windows_of() {
     | [.label, (.used | round), $left, $expected] | @tsv' "$1"
 }
 
+age_of() {
+  local age="$(( $(now) - $(jq -r '.fetched_at // 0' "$1") ))"
+  if (( age < 60 )); then echo "à l'instant"; else echo "il y a $(human_duration "$age")"; fi
+}
+
 render_source() {
-  local source="$1" label cache error fetched_at age
+  local source="$1" label cache error age
   label="$(label_of "$source")"
   cache="$CACHE_DIR/$source.json"
   error="$(cat "$CACHE_DIR/$source.error" 2>/dev/null || true)"
@@ -250,9 +262,7 @@ render_source() {
     printf '%s%s  %s%s\n\n' "$DIM" "$label" "${error:-pas encore de données}" "$RESET"
     return
   fi
-  fetched_at="$(jq -r '.fetched_at // 0' "$cache")"
-  age="$(( $(now) - fetched_at ))"
-  if (( age < 60 )); then age="à l'instant"; else age="il y a $(human_duration "$age")"; fi
+  age="$(age_of "$cache")"
   printf '%s%s%s  %s%s%s' "$BOLD$BLUE" "$label" "$RESET" "$DIM" "$age" "$RESET"
   [[ -n "$error" ]] && printf '  %s%s%s' "$YELLOW" "$error" "$RESET"
   printf '\n'
@@ -306,6 +316,110 @@ popup() {
   done
 }
 
+refresh_through_agent() {
+  launchctl kickstart "gui/$(id -u)/$REFRESH_AGENT" > /dev/null 2>&1
+}
+
+menu_text() {
+  printf '%s' "${1//|//}"
+}
+
+menu_color() {
+  local used="$1"
+  if (( used >= 80 )); then echo "#d70015,#ff6961"; elif (( used >= 50 )); then echo "#c45500,#ffb340"; else echo "#248a3d,#30d158"; fi
+}
+
+menu_bar() {
+  local used="$1" width=12 filled i text=""
+  filled=$(( (used * width + 50) / 100 ))
+  (( filled > width )) && filled=$width
+  for (( i = 0; i < width; i++ )); do
+    if (( i < filled )); then text+="█"; else text+="░"; fi
+  done
+  printf '%s' "$text"
+}
+
+menu_pace() {
+  local used="$1" expected="$2" delta
+  [[ -n "$expected" ]] || return 0
+  delta=$(( used - expected ))
+  if (( delta >= 3 )); then
+    printf ' · en avance de %d %%' "$delta"
+  elif (( delta <= -3 )); then
+    printf ' · en réserve de %d %%' "$(( -delta ))"
+  else
+    printf ' · dans le rythme'
+  fi
+}
+
+swiftbar_source() {
+  local source="$1" label cache error
+  label="$(label_of "$source")"
+  cache="$CACHE_DIR/$source.json"
+  error="$(cat "$CACHE_DIR/$source.error" 2>/dev/null || true)"
+  if [[ ! -s "$cache" ]]; then
+    printf '%s · %s | color=gray\n' "$label" "$(menu_text "${error:-pas encore de données}")"
+    return
+  fi
+  printf '%s · %s | size=13\n' "$label" "$(age_of "$cache")"
+  [[ -n "$error" ]] && printf '⚠ %s | color=#c45500,#ffb340 size=11\n' "$(menu_text "$error")"
+  local name used left expected reset_text
+  while IFS=$'\t' read -r name used left expected; do
+    if [[ -z "$left" ]]; then
+      reset_text=""
+    elif (( left <= 0 )); then
+      reset_text="  fenêtre réinitialisée"
+      expected=""
+    else
+      reset_text="  reset dans $(human_duration "$left")"
+    fi
+    printf '%s%*s %s %3d %%%s%s | font=Menlo size=12 color=%s\n' \
+      "$(menu_text "$name")" "$(( 18 - ${#name} ))" "" "$(menu_bar "$used")" "$used" \
+      "$reset_text" "$(menu_pace "$used" "$expected")" "$(menu_color "$used")"
+  done < <(windows_of "$cache")
+}
+
+swiftbar_title() {
+  local source cache worst="" freshest=0 fetched_at name used left expected
+  for source in "${SOURCES[@]}"; do
+    cache="$CACHE_DIR/$source.json"
+    [[ -s "$cache" ]] || continue
+    fetched_at="$(jq -r '.fetched_at // 0' "$cache")"
+    (( fetched_at > freshest )) && freshest="$fetched_at"
+    while IFS=$'\t' read -r name used left expected; do
+      [[ -n "$left" ]] && (( left <= 0 )) && continue
+      if [[ -z "$worst" ]] || (( used > worst )); then worst="$used"; fi
+    done < <(windows_of "$cache")
+  done
+  if [[ -z "$worst" ]]; then
+    echo "IA ? | sfimage=gauge.medium"
+    return
+  fi
+  local stale=""
+  (( $(now) - freshest >= STALE_AFTER )) && stale=" ?"
+  if (( worst >= 50 )); then
+    printf '%d %%%s | sfimage=gauge.medium color=%s\n' "$worst" "$stale" "$(menu_color "$worst")"
+  else
+    printf '%d %%%s | sfimage=gauge.medium\n' "$worst" "$stale"
+  fi
+}
+
+swiftbar() {
+  mkdir -p "$CACHE_DIR"
+  local refresh_note=""
+  refresh_through_agent || refresh_note="Agent $REFRESH_AGENT absent : lancer install.sh sur $(hostname -s)"
+  swiftbar_title
+  echo "---"
+  local source
+  for source in "${SOURCES[@]}"; do
+    swiftbar_source "$source"
+    echo "---"
+  done
+  [[ -n "$refresh_note" ]] && printf '⚠ %s | color=#c45500,#ffb340 size=11\n' "$refresh_note"
+  printf 'Cache sur %s, rafraîchi au plus toutes les 5 min | color=gray size=11\n' "$(hostname -s)"
+  echo "Relire le cache | refresh=true"
+}
+
 main() {
   local command="${1:-}"
   if [[ -z "$command" ]]; then
@@ -316,6 +430,7 @@ main() {
     popup) popup ;;
     show) show ;;
     refresh) refresh ;;
+    swiftbar) swiftbar ;;
     *) usage >&2; exit 1 ;;
   esac
 }
