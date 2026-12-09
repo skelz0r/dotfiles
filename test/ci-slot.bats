@@ -28,14 +28,26 @@ teardown() {
 
 hold() {
   local name="$1" weight="$2"
-  "$SLOT" run -w "$weight" -n "$name" -- bash -c "touch $WORK/$name.started; until [ -f $WORK/release-$name ]; do sleep 0.05; done" 2> /dev/null &
+  "$SLOT" run -w "$weight" -n "$name" -- bash -c "touch $WORK/$name.started; until [ -f $WORK/release-$name ]; do sleep 0.05; done" 2> "$WORK/$name.err" &
+  echo "$!" > "$WORK/$name.pid"
+}
+
+explain_timeout() {
+  echo "timed out waiting for: $1"
+  "$SLOT" status 2>&1 || true
+  local err
+  for err in "$WORK"/*.err; do
+    [[ -s "$err" ]] || continue
+    echo "--- ${err##*/}"
+    cat "$err"
+  done
 }
 
 wait_for() {
   local tries=0
   until [[ -e "$1" ]]; do
     tries=$((tries + 1))
-    [[ "$tries" -lt 100 ]] || return 1
+    [[ "$tries" -lt 100 ]] || { explain_timeout "$1"; return 1; }
     sleep 0.05
   done
 }
@@ -105,7 +117,7 @@ stays_absent() {
 @test "the room of a killed run is given back" {
   hold a 10
   wait_for "$WORK/a.started"
-  pkill -9 -f "ci-slot run -w 10 -n a" || true
+  kill -9 "$(cat "$WORK/a.pid")"
   hold b 10
   wait_for "$WORK/b.started"
 }
@@ -170,11 +182,11 @@ stays_absent() {
 @test "runs started at the same instant all run their command" {
   for round in 1 2 3 4 5; do
     for run in $(seq 12); do
-      "$SLOT" run -w 1 -- touch "$WORK/ran-$round-$run" 2> /dev/null &
+      "$SLOT" run -w 1 -- touch "$WORK/ran-$round-$run" 2> "$WORK/run-$round-$run.err" &
     done
     wait
   done
-  [ "$(ls "$WORK" | grep -c '^ran-')" -eq 60 ]
+  [ "$(ls "$WORK" | grep -c '^ran-')" -eq 60 ] || { explain_timeout "60 runs"; return 1; }
 }
 
 @test "forty runs waiting together fill the free room within seconds" {
@@ -199,7 +211,7 @@ busy() {
 }
 
 hold_light() {
-  "$SLOT" run -w 10 -n light "$@" -- bash -c "touch $WORK/light.started; until [ -f $WORK/release-a ]; do sleep 0.05; done" 2> /dev/null &
+  "$SLOT" run -w 10 -n light "$@" -- bash -c "touch $WORK/light.started; until [ -f $WORK/release-a ]; do sleep 0.05; done" 2> "$WORK/light.err" &
 }
 
 @test "a step that used less than it declared is admitted by what it really used" {
