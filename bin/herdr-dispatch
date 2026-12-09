@@ -169,7 +169,7 @@ main_agent_for() {
     0) printf '%s' "$named" ;;
     1) printf '%s' "$mains" ;;
     *)
-      if printf '%s\n' "$mains" | grep -qx "$named"; then
+      if grep -qx "$named" <<< "$mains"; then
         printf '%s' "$named"
       else
         paint "$RED" "several -main agents in $1: $(printf '%s' "$mains" | tr '\n' ' ')"
