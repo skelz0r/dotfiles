@@ -150,7 +150,7 @@ commit and the length cap, then:
 Read the comment back (`gh pr view <pr> --comments`): no local path
 left, media rendered.
 
-With a review guide, rebuild it (`python3 build.py` in its directory) and
+With a review guide, rebuild it (`python3 ~/.claude/skills/pr-review-guide/assets/build.py <guide dir>`) and
 republish it to the same folder: its Proofs tab is generated from this
 comment and its media, so a guide published before the comment shows
 none, or an older one. The build warns when the comment is at another
