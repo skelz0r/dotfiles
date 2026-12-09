@@ -29,6 +29,7 @@ LOCKS_DIR="$STATE_DIR/locks"
 SENT_RETENTION_MINUTES=60
 FAILED_RETENTION_MINUTES=1440
 CLEAR_TIMEOUT_SECONDS="${HERDR_DISPATCH_CLEAR_TIMEOUT_SECONDS:-20}"
+SETTLE_SECONDS="${HERDR_DISPATCH_SETTLE_SECONDS:-1}"
 PROMPT_START_TIMEOUT_MS=10000
 STALLED_PROMPT_GRACE_MS=30000
 PIDLESS_LOCK_STALE_MINUTES=1
@@ -559,10 +560,10 @@ start_tab_agent() {
 }
 
 wait_for_clear() {
-  local previous_session="$2" waited=0 current_session
-  while [[ "$waited" -lt "$CLEAR_TIMEOUT_SECONDS" ]]; do
-    sleep 1
-    waited=$((waited + 1))
+  local previous_session="$2" deadline current_session
+  deadline=$(( $(now_ms) + CLEAR_TIMEOUT_SECONDS * 1000 ))
+  while [[ "$(now_ms)" -lt "$deadline" ]]; do
+    sleep "$SETTLE_SECONDS"
     current_session="$(agent_field "$1" agent_session.value || true)"
     if [[ -n "$current_session" && "$current_session" != "$previous_session" ]]; then
       return 0
@@ -601,7 +602,7 @@ wipe_input() {
     pane="$(agent_field "$2" pane_id)" || { fail_job "$1" "no pane found for $2"; return 1; }
   fi
   wiped="$(herdr pane send-keys "$pane" C-c 2>&1)" || { fail_job "$1" "wipe input: $wiped"; return 1; }
-  sleep 1
+  sleep "$SETTLE_SECONDS"
 }
 
 process_job() {
@@ -653,7 +654,7 @@ process_job() {
     session_before="$(agent_field "$agent" agent_session.value || true)"
     cleared="$(herdr agent prompt "$agent" "/clear" 2>&1)" || { fail_job "$job_dir" "/clear: $cleared"; return 1; }
     wait_for_clear "$agent" "$session_before" || { fail_job "$job_dir" "/clear without a new session after ${CLEAR_TIMEOUT_SECONDS}s"; return 1; }
-    sleep 1
+    sleep "$SETTLE_SECONDS"
   fi
 
   if ! prompted="$(herdr agent prompt "$agent" "$(cat "$job_dir/prompt")" --wait --until working --until blocked --timeout "$PROMPT_START_TIMEOUT_MS" 2>&1)"; then

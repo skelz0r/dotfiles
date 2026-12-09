@@ -13,6 +13,7 @@ setup() {
   setup_sandbox
   export FAKE_HERDR_WORLD="$BATS_TEST_TMPDIR/world"
   export HERDR_DISPATCH_STATE_DIR="$BATS_TEST_TMPDIR/state"
+  export HERDR_DISPATCH_SETTLE_SECONDS=0.2
   mkdir -p "$FAKE_HERDR_WORLD/agents" "$BATS_TEST_TMPDIR/bin"
   cp "$FIXTURES/fake-herdr" "$STUB_DIR/herdr"
   chmod +x "$STUB_DIR/herdr"
@@ -705,6 +706,7 @@ wS:p2 ~/.claude-superdocu"
   superdocu_world
   printf 'First' | "$DISPATCH" enqueue --workspace wS --label Superdocu > /dev/null
   wait_until 15 '[[ "$(job_states)" == "sent " ]]'
+  wait_until 10 '[[ ! -e "$FAKE_HERDR_WORLD/agents/superdocu-main/turn" ]]'
   set_status superdocu-main idle
   printf 'Second' | "$DISPATCH" enqueue --workspace wS --label Superdocu > /dev/null
   wait_until 15 '[[ "$(job_states)" == "sent sent " ]]'
