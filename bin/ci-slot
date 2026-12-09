@@ -157,16 +157,34 @@ lock_identity() {
   ls -di "$LOCK_DIR" 2> /dev/null | awk '{print $1}'
 }
 
+lock_owner() {
+  local entry
+  for entry in "$LOCK_DIR"/owner.*; do
+    [[ -e "$entry" ]] || continue
+    echo "${entry##*/owner.}"
+    return 0
+  done
+}
+
+break_lock_of() {
+  rm "$LOCK_DIR/owner.$1" 2> /dev/null || return 0
+  rmdir "$LOCK_DIR" 2> /dev/null || true
+}
+
 take_lock() {
   mkdir -p "$STATE_DIR"
   local owner identity seen_without_pid="" polls_without_pid=0
-  while ! mkdir "$LOCK_DIR" 2> /dev/null; do
-    owner="$(cat "$LOCK_DIR/pid" 2> /dev/null || true)"
+  while true; do
+    if mkdir "$LOCK_DIR" 2> /dev/null; then
+      : 2> /dev/null > "$LOCK_DIR/owner.$$" && return 0
+      continue
+    fi
+    owner="$(lock_owner)"
     [[ "$owner" != "$$" ]] || return 0
     if [[ -n "$owner" ]]; then
       polls_without_pid=0
       if ! alive "$owner"; then
-        rm -rf "$LOCK_DIR"
+        break_lock_of "$owner"
         continue
       fi
     else
@@ -184,11 +202,10 @@ take_lock() {
     fi
     sleep 0.05
   done
-  echo "$$" > "$LOCK_DIR/pid"
 }
 
 release_lock() {
-  rm -rf "$LOCK_DIR"
+  break_lock_of "$$"
 }
 
 field() {

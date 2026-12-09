@@ -115,6 +115,15 @@ stays_absent() {
   finishes_within 10 "$SLOT" run -w 1 -- true
 }
 
+@test "a lock held by a run killed meanwhile does not block the next runs" {
+  bash -c 'exit 0' &
+  local dead=$!
+  wait "$dead"
+  mkdir -p "$CI_SLOT_STATE_DIR/lock"
+  touch "$CI_SLOT_STATE_DIR/lock/owner.$dead"
+  finishes_within 10 "$SLOT" run -w 1 -- true
+}
+
 @test "a run started from within another run does not wait for itself" {
   run "$SLOT" run -w 10 -- "$SLOT" run -w 10 -- echo nested
   [ "$status" -eq 0 ]
