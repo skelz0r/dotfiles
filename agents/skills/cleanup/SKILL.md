@@ -163,18 +163,20 @@ PR's media and of the tab.
    ```bash
    KEY="worktree:$(basename "$PRIMARY_ROOT"):$(basename <worktree path>)"
    navette post --key "$KEY" --template wrap_up --fields - \
-     --description "<one line: PR merged, or what blocks>" \
+     --description "<one line no field holds>" \
      --link "pr|PR #<n>|<PR url>" --status <done|unread> <<'JSON'
-   {"outcome": "merged", "cleaned": ["worktree", "branche", "bases"],
-    "remaining": [{"key": "ags-approve", "text": "ags approve template-drift"}]}
+   {"outcome": "<outcome>", "cleaned": ["<what was removed>", "…"],
+    "remaining": [{"key": "<stable slug>", "text": "<follow-up not done>"}]}
    JSON
    ```
 
-   `navette template wrap_up` gives the fields: `outcome` what became
-   of the work, `cleaned` one entry per thing removed, `remaining` the
+   `navette template wrap_up` gives the fields. `outcome` is `merged`
+   for a merged PR or a direct push, `closed` for a PR closed
+   unmerged, `abandoned` for a plan abandoned, `duplicate` for a topic
+   done meanwhile elsewhere. `cleaned` has one entry per thing
+   removed (worktree, branche, bases, médias). `remaining` lists the
    follow-ups not done (an `after_merge` point of the `pr` template
-   left open), none when all is done. The description holds only what
-   no field does.
+   left open), `[]` when all is done.
 
    Never pass `--type` to an item that exists: the post keeps its kind
    (feature, bugfix…), which the inbox filters and counts on. Stamping
@@ -228,8 +230,10 @@ PR's media and of the tab.
 
    When step 3 or 4 stopped the cleanup, post `--status waiting`
    instead, with what blocks (missing review, open findings,
-   unpublished commits) in the first line: the item must not look
-   finished while the worktree is still there.
+   unpublished commits) in the first line and without `--template`
+   nor `--fields`: the item must not look finished while the worktree
+   is still there, and it keeps its `pr` template while the pull
+   request is open.
 
 9. Always close the tab of the worktree if it exists, whichever way
    step 5 went. Detect the multiplexer like `/start`: herdr when
