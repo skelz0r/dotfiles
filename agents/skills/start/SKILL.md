@@ -137,7 +137,14 @@ inside the other inherits its variable, so herdr is checked first):
      - internal tooling pushed directly: run `/cleanup` right away, which
        archives the item;
      - blocked on the user: `--status waiting`, what is expected in the
-       first line;
+       first line, and still the template of the phase. A PR stays on
+       `--template pr`: the blocker goes in `conditions` (what must hold
+       before merging) or `decisions` (a choice, with its options), not
+       in a free description with `--option` (SKE-326: a merge refused
+       by the review gate was posted without template). Design
+       decisions to settle before implementing go as `questions` of
+       `--template plan`, plan mode or not, never as separate
+       `navette ask` (SKE-335, SKE-336);
    - for every pull request, whatever its kind (feature, bugfix,
      cleanup, refactoring), two proofs once the code is finished and
      pushed, before handing back: an agentic review through the
