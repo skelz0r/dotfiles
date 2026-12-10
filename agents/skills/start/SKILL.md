@@ -123,12 +123,17 @@ inside the other inherits its variable, so herdr is checked first):
      item step 5 posts carries neither), and creates the item if the
      new session gets there first. Then update that key when the work
      ends, before handing back:
-     - PR opened, with its two proofs below: `--status waiting`, `--link`
-       to the PR, description "à relire et merger, puis `/cleanup`", and
-       the next-step `--option` that `agentic-review reviewer` decides
-       (`codex-review`, step 8). The session never runs `/cleanup`
-       itself on a pull request: it would merge it before the user's
-       review;
+     - PR opened, with its two proofs below: `--status waiting
+       --template pr --fields -`, `--link` to the PR, a one-line
+       description "à relire et merger". `navette template pr` gives the
+       fields: `summary` is what the PR does in 2 or 3 sentences,
+       `conditions` what must hold before merging, `after_merge` the
+       follow-ups besides `/cleanup`. The template's own button merges
+       then cleans up, so no merge `--option`: `agentic-review reviewer`
+       (`codex-review`, step 8) decides between that button and a review
+       to request, offered as `--option` with the review as a condition.
+       The session never runs `/cleanup` itself on a pull request: it
+       would merge it before the user's review;
      - internal tooling pushed directly: run `/cleanup` right away, which
        archives the item;
      - blocked on the user: `--status waiting`, what is expected in the
@@ -251,13 +256,18 @@ says so. Everything above holds, with these changes.
     GitHub (comments, issues, statuses). The hook enforces it; reading
     code, running read-only commands and the test suite stay allowed;
   - the plan goes to `~/.local/state/plans/<worktree name>.md`, never
-    inside the worktree. Format of the `/plan` command: context, then
-    for a size S or M topic numbered steps naming `file:line`, the
-    tests to touch and the risks; for a size L topic a framing
+    inside the worktree. One `##` section per field of `navette
+    template plan`, under its label and in its order, an empty one
+    left out, so each section posts as is into its field. Content of
+    the `/plan` command: for a size S or M topic numbered steps naming
+    `file:line`, with their risks; for a size L topic a framing
     instead: proposed split into pull requests, open questions, and
-    the offer of a `/grilling` round before planning further. Drafts
-    of comments or issues the plan calls for go at its end, ready to
-    paste;
+    the offer of a `/grilling` round before planning further. Each
+    question is `- Q<n>. <question>` followed by 2 to 6 options, the
+    recommended one first: the template refuses a question without
+    options, so a question only the user can answer offers its likely
+    answers and « Autre (je précise en texte libre) ». Drafts of
+    comments or issues the plan calls for are ready to paste;
   - right before posting, check nothing landed meanwhile: `git fetch`,
     `git log --all --since=<date given in the brief>` and `gh pr list
     --search` on the topic, then `git status --porcelain` empty and
@@ -265,19 +275,27 @@ says so. Everything above holds, with these changes.
     meanwhile is posted `--status unread` with the evidence (SHA, PR)
     and ends with `/cleanup`;
   - post the plan on the item of the topic: `navette post --key <key>
-    --status waiting --description "$(cat <plan file>)"` with the
-    options `Implémenter`, `Poster les brouillons seulement`,
-    `Abandonner`; the first line says what is expected and that the
-    worktree is clean with 0 commit ahead;
+    --status waiting --template plan --fields -`, the JSON on stdin
+    (never a file in the worktree), each section of the plan file
+    verbatim in its field and each question a `questions` point keyed
+    `q<n>`, with the options `Implémenter`, `Poster les brouillons
+    seulement`, `Abandonner`. The description is one line: what is
+    expected and that the worktree is clean with 0 commit ahead; never
+    the plan, whose headings a field covers;
   - on `Implémenter`: `plan-only off .`, implement the steps of the
     plan file, then the normal end of a topic (atomic commits, PR or
     direct push, `codex-review`, `pr-proof`, item updated as in step 3);
   - on `Poster les brouillons seulement`: `plan-only off .`, post the
     drafts as written in the plan, then `/cleanup`;
   - on `Abandonner`: `/cleanup`, which drops the mark with the worktree;
+  - a choice on a question, which comes back with the key `q<n>` of
+    its point: write it under that question in the plan file, then
+    repost the whole `questions` list with that point `"state":
+    "done"` (a point left out is withdrawn); when it changes the plan,
+    handle it as below;
   - any other text: append it to the plan file as the answer to its
-    questions, run `/replan <plan file>`, then
-    post the new plan the same way.
+    questions, run `/replan <plan file>` keeping its sections and the
+    numbers of its questions, then post the new plan the same way.
 
 ## Report
 
