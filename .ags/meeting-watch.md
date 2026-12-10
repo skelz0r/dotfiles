@@ -85,24 +85,33 @@ the meeting file.
    - repository the table marks as another team's: tracker only or a
      reminder, never /start.
 7. The meeting item, posted without this session's context (it will
-   be reused):
+   be reused), on the `meeting` template:
 
    ```sh
    env -u CLAUDE_CODE_BRIDGE_SESSION_ID -u HERDR_PANE_ID \
      navette post --key "meeting:<context>:<new name without .md>" \
      --type meeting --title "Réunion <DD/MM> : <readable subject>" \
+     --template meeting --fields <fields file> \
      --doc resume=<summary file> --status unread \
-     --description "$(cat <item file>)"
+     --description "<one line>"
    ```
 
-   `--doc` takes the title from the summary's first heading and
-   rewrites the document in place on a `resummary`.
+   `navette template meeting` gives the fields and the skeleton of
+   the fields file: follow it, in the user's language. `summary` is
+   the meeting in 2 lines, `file` the new file name, one `actions`
+   point per action kept with its sort as `triage` (the item of the
+   topic or the evidence in `url`, a draft's full text in `body`),
+   its `key` a stable slug of the action. On a `resummary` the list
+   given replaces the item's: give every action again, with the keys
+   it already had (`navette show` the item first).
 
-   Short description, in the user's language, conclusions first: the
-   summary in 2 lines, the new file name, then one line per action
-   with its sort: plan started (key of the topic's item), sent to
-   <session>, already done (evidence), reminder, draft (its full
-   text). `--status waiting` only when a draft waits for the user.
+   The description holds only what no field does, in one line (a
+   point for info, else the date and duration); never a section a
+   field covers. An empty one keeps the item's former description.
+   `--status waiting` only when a draft waits for the user. `--doc`
+   takes the title from the summary's first heading and rewrites the
+   document in place on a `resummary`. When the template lacks room for something worth
+   saying, add `--feedback "missing_field: <what>"`.
 
 ## End
 
