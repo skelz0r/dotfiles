@@ -355,8 +355,12 @@ passes found nine defects and rewrote the commit.
 The same `agentic-review reviewer` decides the next step offered on the pull request's `waiting`
 item in the navette inbox (`navette-inbox`), whoever posts it:
 
-- exit 1 (no review required, or already approved): `--option "Merger puis /cleanup"`;
-- teams printed: `--option "Demander une review à <team>"`, and no merge option. The click runs
+The item is posted `--template pr` (`navette template pr`), whose built-in button merges then
+cleans up, so it never carries a merge `--option`:
+
+- exit 1 (no review required, or already approved): no option, the button merges;
+- teams printed: `--option "Demander une review à <team>"`, and the review as a `conditions`
+  point, which keeps the button disabled. The click runs
   `agentic-review publish --request-reviewer <org/team>`, then reposts the key `--status blocked`
   (« Review demandée à <team> ») instead of archiving it;
 - exit 0 with no team (an approval required, nobody named in the ruleset, `CODEOWNERS` nor
@@ -364,7 +368,7 @@ item in the navette inbox (`navette-inbox`), whoever posts it:
   option per team.
 
 A pull request carrying the label that the repository's `REVIEW.md` lets merge without review
-keeps "Merger puis /cleanup".
+keeps the merge button, without a review condition.
 
 #### Record the review in navette
 
