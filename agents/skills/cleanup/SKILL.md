@@ -162,10 +162,19 @@ PR's media and of the tab.
 
    ```bash
    KEY="worktree:$(basename "$PRIMARY_ROOT"):$(basename <worktree path>)"
-   navette post --key "$KEY" \
-     --description "<what was removed, PR merged>" \
-     --link "pr|PR #<n>|<PR url>" --status <done|unread>
+   navette post --key "$KEY" --template wrap_up --fields - \
+     --description "<one line: PR merged, or what blocks>" \
+     --link "pr|PR #<n>|<PR url>" --status <done|unread> <<'JSON'
+   {"outcome": "merged", "cleaned": ["worktree", "branche", "bases"],
+    "remaining": [{"key": "ags-approve", "text": "ags approve template-drift"}]}
+   JSON
    ```
+
+   `navette template wrap_up` gives the fields: `outcome` what became
+   of the work, `cleaned` one entry per thing removed, `remaining` the
+   follow-ups not done (an `after_merge` point of the `pr` template
+   left open), none when all is done. The description holds only what
+   no field does.
 
    Never pass `--type` to an item that exists: the post keeps its kind
    (feature, bugfix…), which the inbox filters and counts on. Stamping
