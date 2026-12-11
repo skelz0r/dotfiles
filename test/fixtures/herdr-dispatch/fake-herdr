@@ -177,8 +177,10 @@ case "$command" in
   "agent get")
     parse "" "" "$@"
     require_positionals 1
-    require_agent "$(positional 1)"
-    agent_info "$(positional 1)"
+    target="$(positional 1)"
+    [ -d "$world/agents/$target" ] || target="$(agent_of_pane "$target")" || target="$(positional 1)"
+    require_agent "$target"
+    agent_info "$target"
     ;;
   "agent wait")
     parse "" "--until --timeout" "$@"
@@ -210,6 +212,16 @@ case "$command" in
         [ -z "$config_dir" ] || grep -lF "\"sessionId\":\"$old_session\"" "$config_dir"/sessions/*.json 2>/dev/null | while read -r sessions_file; do
           sed "s/$old_session/$new_session/" "$sessions_file" > "$sessions_file.tmp" && mv "$sessions_file.tmp" "$sessions_file"
         done
+        case "$name" in
+          *:*) ;;
+          *)
+            cleared_pane="$(agent_file "$name" pane_id)"
+            cleared_pane="${cleared_pane:-$(agent_file "$name" workspace_id):p1}"
+            mv "$world/agents/$name" "$world/agents/$cleared_pane"
+            echo "$cleared_pane" > "$world/agents/$cleared_pane/pane_id"
+            name="$cleared_pane"
+            ;;
+        esac
       fi
     else
       start_turn "$name"

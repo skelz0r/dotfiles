@@ -572,6 +572,13 @@ wait_for_clear() {
   [[ -z "$previous_session" ]]
 }
 
+restore_agent_name() {
+  local renamed
+  valid_pane_id "$3" && return 0
+  [[ "$(agent_field "$2" name || true)" != "$3" ]] || return 0
+  renamed="$(herdr agent rename "$2" "$3" 2>&1)" || { fail_job "$1" "agent rename after /clear: $renamed"; return 1; }
+}
+
 check_pane_target() {
   local pane pane_workspace pane_name
   pane="$(herdr agent get "$2" 2> /dev/null || true)"
@@ -606,7 +613,7 @@ wipe_input() {
 }
 
 process_job() {
-  local job_dir="$1" format agent workspace_id label clear tab_cwd agent_workspace mains waited session_before cleared prompted status
+  local job_dir="$1" format agent workspace_id label clear tab_cwd agent_workspace mains waited pane_id session_before cleared prompted status
   format="$(cat "$job_dir/format" 2> /dev/null || true)"
   if [[ "$format" != "$JOB_FORMAT" ]]; then
     fail_job "$job_dir" "job format ${format:-missing} unknown to herdr-dispatch $VERSION ($SELF), which reads format $JOB_FORMAT: update it"
@@ -651,9 +658,15 @@ process_job() {
   set_state "$job_dir" sending
   wipe_input "$job_dir" "$agent" || return 1
   if [[ "$clear" == "clear" ]]; then
-    session_before="$(agent_field "$agent" agent_session.value || true)"
+    if valid_pane_id "$agent"; then
+      pane_id="$agent"
+    else
+      pane_id="$(agent_field "$agent" pane_id)" || { fail_job "$job_dir" "no pane found for $agent"; return 1; }
+    fi
+    session_before="$(agent_field "$pane_id" agent_session.value || true)"
     cleared="$(herdr agent prompt "$agent" "/clear" 2>&1)" || { fail_job "$job_dir" "/clear: $cleared"; return 1; }
-    wait_for_clear "$agent" "$session_before" || { fail_job "$job_dir" "/clear without a new session after ${CLEAR_TIMEOUT_SECONDS}s"; return 1; }
+    wait_for_clear "$pane_id" "$session_before" || { fail_job "$job_dir" "/clear without a new session after ${CLEAR_TIMEOUT_SECONDS}s"; return 1; }
+    restore_agent_name "$job_dir" "$pane_id" "$agent" || return 1
     sleep "$SETTLE_SECONDS"
   fi
 
