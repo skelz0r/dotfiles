@@ -311,6 +311,19 @@ says so. Everything above holds, with these changes.
     questions, run `/replan <plan file>` keeping its sections and the
     numbers of its questions, then post the new plan the same way.
 
+## Fan-out
+
+When the caller starts several topics of the same kind at once (an
+audit or a review split into many worktrees, `--bulk`), their local
+CIs must not hold back the work someone waits for: step 4 prefixes
+the launch with `CI_SLOT_PRIORITY=bulk`, inherited by the session and
+every `ci-slot run` it starts, so their steps queue behind the normal
+ones and move up only after waiting.
+
+```bash
+<setup script> <name> && cd "<worktree lookup>" && CI_SLOT_PRIORITY=bulk dclaude --brief-file <brief file>
+```
+
 ## Report
 
 Tab name and herdr workspace it opened in (flag the fallback to the
