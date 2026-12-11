@@ -218,14 +218,21 @@ inside the other inherits its variable, so herdr is checked first):
    come back from `HERDR_PANE_ID`, and both would point at this session
    instead of the new one. The new session reposts the key first thing
    (step 3) and takes them over; a post without them never erases them,
-   so the order does not matter:
+   so the order does not matter.
+
+   Post it from inside the new worktree: navette takes the item's
+   repository, hence its team, from the `origin` of the current
+   directory, and an item never changes team afterwards. Posted from
+   the caller's directory, a /start launched by the meeting-watch job
+   from `~/dotfiles` filed an apistration topic under team skelz0r and
+   repository `skelz0r/dotfiles` for good (SKE-328):
 
    ```bash
    KEY="worktree:$(basename "$PRIMARY_ROOT"):$(basename "<worktree path>")"
    [[ $KEY == worktree:*:* ]] || { echo "bad key: $KEY"; exit 1; }
-   env -u CLAUDE_CODE_BRIDGE_SESSION_ID -u HERDR_PANE_ID \
+   (cd "<worktree path>" && env -u CLAUDE_CODE_BRIDGE_SESSION_ID -u HERDR_PANE_ID \
      navette post --key "$KEY" --type <feature|bugfix|…> --title "<topic>" \
-     --description "<one or two lines of the brief>" --status info
+     --description "<one or two lines of the brief>" --status info)
    ```
 
    Never `--option` on this post: its actions would have no pane to go
