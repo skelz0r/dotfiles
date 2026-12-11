@@ -33,6 +33,9 @@ OBSERVED_MIN_CORES_MILLI=100
 DEFAULT_TIMEOUT=30m
 TIMEOUT_EXIT_STATUS=124
 KILL_GRACE_SECONDS="${CI_SLOT_KILL_GRACE_SECONDS:-10}"
+DEFAULT_AGING=10m
+PRIORITIES="merge high normal bulk"
+HIGHEST_AGED_RANK=2
 
 usage() {
   cat << EOF
@@ -41,7 +44,7 @@ Usage: $(basename "$0") COMMAND [ARGS]
 Share the CPU of this machine between the heavy steps of the local CI
 of every project and worktree. Each step asks for a weight (about the
 cores it keeps busy) and runs once the weights already running leave
-room for it, in arrival order.
+room for it, by priority then in arrival order.
 
 Commands:
   run [OPTIONS] -- COMMAND...   Wait for room, run COMMAND, give the room
@@ -54,6 +57,8 @@ Options of run:
   -w, --weight N        Cores the step keeps busy (default: 1). A weight
                         above the capacity runs alone
   -n, --name NAME       Label shown by status (default: COMMAND)
+  -p, --priority CLASS  merge, high, normal or bulk (default:
+                        CI_SLOT_PRIORITY, else normal), see Priorities
   --wait-file PATH      Write "<wait start epoch>" when waiting starts,
                         then "<wait start epoch> <acquired epoch>", so
                         a caller can keep the wait out of its timeout
@@ -91,6 +96,17 @@ heavy work started outside ci-slot (Xcode builds, dev servers) is
 counted too, unless the steps running use under a quarter of the
 capacity: a high load never brings ci-slot down to one step at a time.
 
+Priorities: a step waits behind the steps of its class and of the
+classes above it, in arrival order, and goes ahead of the classes
+below, never stopping a step already running.
+  merge    a merge commit whose status gates a deploy; scripts only
+  high     a bugfix or internal tooling someone waits for
+  normal   everything else
+  bulk     mass work started in a fan-out (/start --bulk)
+Set CI_SLOT_PRIORITY once for a whole local CI: every step inherits
+it. A step waiting CI_SLOT_AGING (default: 10m) moves up one class,
+up to high at most, so the low classes are never starved.
+
 Only the steps that the room could take check it every poll; the ones
 further back check less often the further back they are (up to 15
 polls apart), so hundreds of waiting steps stay cheap. status reads
@@ -106,6 +122,9 @@ Environment:
   CI_SLOT_OBSERVED_MIN_SECONDS
                        Shortest run learned (default: 5)
   CI_SLOT_TIMEOUT      Default timeout of run (default: 30m, 0 for none)
+  CI_SLOT_PRIORITY     Default class of run (default: normal)
+  CI_SLOT_AGING        Wait after which a step moves up one class
+                       (default: 10m, 0 for never)
   CI_SLOT_KILL_GRACE_SECONDS
                        Wait between TERM and KILL (default: 10)
 
@@ -321,12 +340,53 @@ next_poll_millis() {
   ((NEXT_POLL_MILLIS <= poll * FAR_POLL_MAX_FACTOR)) || NEXT_POLL_MILLIS=$((poll * FAR_POLL_MAX_FACTOR))
 }
 
-next_ticket() {
+next_ticket_number() {
   local counter="$STATE_DIR/counter" value
   value="$(cat "$counter" 2> /dev/null || echo 0)"
   value=$((value + 1))
   echo "$value" > "$counter"
   printf '%012d' "$value"
+}
+
+rank_of_priority() {
+  local rank=1 priority
+  for priority in $PRIORITIES; do
+    [[ "$priority" != "$1" ]] || { echo "$rank"; return 0; }
+    rank=$((rank + 1))
+  done
+  return 1
+}
+
+priority_of_ticket() {
+  local ticket="${1##*/}"
+  ((${#ticket} > 12)) || { echo legacy; return; }
+  case "${ticket:0:1}" in
+    1) echo merge ;;
+    2) echo high ;;
+    3) echo normal ;;
+    4) echo bulk ;;
+    *) echo legacy ;;
+  esac
+}
+
+aged_rank() {
+  local rank="$PRIORITY_RANK" waited=$(($(date +%s) - QUEUED_AT))
+  ((AGING_SECONDS > 0 && rank > HIGHEST_AGED_RANK)) || { echo "$rank"; return; }
+  rank=$((rank - waited / AGING_SECONDS))
+  ((rank >= HIGHEST_AGED_RANK)) || rank="$HIGHEST_AGED_RANK"
+  echo "$rank"
+}
+
+promote_when_aged() {
+  local rank aged
+  rank="${TICKET:0:1}"
+  aged="$(aged_rank)"
+  ((aged < rank)) || return 0
+  take_lock
+  if mv "$QUEUE_DIR/$TICKET" "$QUEUE_DIR/$aged${TICKET:1}" 2> /dev/null; then
+    TICKET="$aged${TICKET:1}"
+  fi
+  release_lock
 }
 
 write_entry() {
@@ -535,8 +595,8 @@ json_string() {
 record_history() {
   local status="$1"
   mkdir -p "$STATE_DIR"
-  printf '{"name":%s,"cwd":%s,"weight":%s,"queued_at":%s,"started_at":%s,"ended_at":%s,"status":%s}\n' \
-    "$(json_string "$NAME")" "$(json_string "$PWD")" "$WEIGHT" "$QUEUED_AT" "$ACQUIRED_AT" "$(date +%s)" "$status" \
+  printf '{"name":%s,"cwd":%s,"weight":%s,"priority":%s,"queued_at":%s,"started_at":%s,"ended_at":%s,"status":%s}\n' \
+    "$(json_string "$NAME")" "$(json_string "$PWD")" "$WEIGHT" "$(json_string "$PRIORITY")" "$QUEUED_AT" "$ACQUIRED_AT" "$(date +%s)" "$status" \
     >> "$STATE_DIR/history.jsonl" || true
 }
 
@@ -567,12 +627,13 @@ try_acquire() {
 wait_for_room() {
   local started notified_at waited_for_room=false
   started="$(date +%s)"
+  QUEUED_AT="$started"
   notified_at=0
   [[ -z "$WAIT_FILE" ]] || echo "$started" > "$WAIT_FILE"
 
   mkdir -p "$HOLDERS_DIR" "$QUEUE_DIR"
   take_lock
-  TICKET="$(next_ticket)"
+  TICKET="$PRIORITY_RANK$(next_ticket_number)"
   write_entry "$QUEUE_DIR/$TICKET"
   release_lock
 
@@ -584,10 +645,10 @@ wait_for_room() {
     fi
     next_poll_millis
     pause_millis "$NEXT_POLL_MILLIS"
+    promote_when_aged
   done
 
   [[ -z "$WAIT_FILE" ]] || echo "$started $(date +%s)" > "$WAIT_FILE"
-  QUEUED_AT="$started"
   ACQUIRED_AT="$(date +%s)"
   local waited=$((ACQUIRED_AT - started))
   [[ "$waited_for_room" == false || "$waited" == 0 ]] || echo -e "${BLUE}[ci-slot]${NC} $NAME started after waiting ${waited}s" >&2
@@ -599,11 +660,13 @@ run_command() {
   WAIT_FILE=""
   LEARN=true
   TIMEOUT="${CI_SLOT_TIMEOUT:-$DEFAULT_TIMEOUT}"
+  PRIORITY="${CI_SLOT_PRIORITY:-normal}"
   local explicit_timeout=false
   while [[ $# -gt 0 ]]; do
     case "$1" in
       -w | --weight) [[ $# -ge 2 ]] || die_usage "$1 needs a value"; WEIGHT="$2"; shift 2 ;;
       -n | --name) [[ $# -ge 2 ]] || die_usage "$1 needs a value"; NAME="$2"; shift 2 ;;
+      -p | --priority) [[ $# -ge 2 ]] || die_usage "$1 needs a value"; PRIORITY="$2"; shift 2 ;;
       --wait-file) [[ $# -ge 2 ]] || die_usage "$1 needs a value"; WAIT_FILE="$2"; shift 2 ;;
       --declared) LEARN=false; shift ;;
       -t | --timeout) [[ $# -ge 2 ]] || die_usage "$1 needs a value"; TIMEOUT="$2"; explicit_timeout=true; shift 2 ;;
@@ -617,6 +680,8 @@ run_command() {
   [[ -n "$NAME" ]] || NAME="$*"
   NAME="$(printf '%s' "$NAME" | tr '\n' ' ')"
   TIMEOUT_SECONDS="$(duration_seconds "$TIMEOUT")" || die_usage "--timeout must be N, Ns, Nm or Nh: $TIMEOUT"
+  PRIORITY_RANK="$(rank_of_priority "$PRIORITY")" || die_usage "--priority must be one of: $PRIORITIES (got: $PRIORITY)"
+  AGING_SECONDS="$(duration_seconds "${CI_SLOT_AGING:-$DEFAULT_AGING}")" || die_usage "CI_SLOT_AGING must be N, Ns, Nm or Nh: $CI_SLOT_AGING"
 
   if [[ -n "${CI_SLOT_HELD:-}" ]]; then
     [[ "$explicit_timeout" == true && "$TIMEOUT_SECONDS" != 0 ]] || exec "$@"
@@ -668,8 +733,8 @@ list_live_entries() {
     LISTED_WEIGHT=$((LISTED_WEIGHT + ENTRY_WEIGHT))
     observed=""
     [[ -z "$ENTRY_DECLARED" || "$ENTRY_DECLARED" == "$ENTRY_WEIGHT" ]] || observed="  [observed, declared $ENTRY_DECLARED]"
-    printf -v LISTED_LINES '%s  %3s  %5ss  pid %-7s %s  (%s)%s\n' "$LISTED_LINES" "$ENTRY_WEIGHT" \
-      "$((now - ${ENTRY_SINCE:-$now}))" "$ENTRY_PID" "$ENTRY_NAME" "$ENTRY_CWD" "$observed"
+    printf -v LISTED_LINES '%s  %3s  %5ss  pid %-7s %-6s %s  (%s)%s\n' "$LISTED_LINES" "$ENTRY_WEIGHT" \
+      "$((now - ${ENTRY_SINCE:-$now}))" "$ENTRY_PID" "$(priority_of_ticket "$entry")" "$ENTRY_NAME" "$ENTRY_CWD" "$observed"
   done
 }
 

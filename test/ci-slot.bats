@@ -127,6 +127,105 @@ stays_absent() {
   wait_for "$WORK/c.started"
 }
 
+hold_as() {
+  local name="$1" weight="$2"
+  shift 2
+  "$SLOT" run -w "$weight" -n "$name" "$@" -- bash -c "touch $WORK/$name.started; until [ -f $WORK/release-$name ]; do sleep 0.05; done" 2> "$WORK/$name.err" &
+}
+
+@test "a merge commit's step arriving after waiting feature steps starts before them" {
+  hold a 10
+  wait_for "$WORK/a.started"
+  hold b 6
+  queued b
+  hold_as c 6 --priority merge
+  queued c
+  touch "$WORK/release-a"
+  wait_for "$WORK/c.started"
+  stays_absent "$WORK/b.started"
+  touch "$WORK/release-c"
+  wait_for "$WORK/b.started"
+}
+
+@test "every step of a local CI inherits the class set once in its environment" {
+  hold a 10
+  wait_for "$WORK/a.started"
+  hold b 6
+  queued b
+  CI_SLOT_PRIORITY=high hold_as c 6
+  queued c
+  "$SLOT" status | grep -q "high   c  ("
+  touch "$WORK/release-a"
+  wait_for "$WORK/c.started"
+  stays_absent "$WORK/b.started"
+}
+
+@test "steps of the same class keep their arrival order" {
+  hold a 10
+  wait_for "$WORK/a.started"
+  hold_as b 6 --priority high
+  queued b
+  hold_as c 6 --priority high
+  queued c
+  touch "$WORK/release-a"
+  wait_for "$WORK/b.started"
+  stays_absent "$WORK/c.started"
+}
+
+@test "a bulk step that waited long enough goes ahead of a normal step arriving after it" {
+  export CI_SLOT_AGING=1
+  hold a 10
+  wait_for "$WORK/a.started"
+  hold_as b 6 --priority bulk
+  queued b
+  sleep 1.5
+  hold c 6
+  queued c
+  touch "$WORK/release-a"
+  wait_for "$WORK/b.started"
+  stays_absent "$WORK/c.started"
+}
+
+@test "a bulk step never ages past high into the merge class" {
+  export CI_SLOT_AGING=1
+  hold a 10
+  wait_for "$WORK/a.started"
+  hold_as b 6 --priority bulk
+  queued b
+  hold_as c 6 --priority merge
+  queued c
+  sleep 3
+  touch "$WORK/release-a"
+  wait_for "$WORK/c.started"
+  stays_absent "$WORK/b.started"
+}
+
+@test "a step queued by a version without priorities is still served first" {
+  hold a 10
+  wait_for "$WORK/a.started"
+  bash -c "sleep 30" &
+  local legacy_pid=$!
+  printf 'pid=%s\nweight=6\nname=legacy\nsince=%s\ncwd=%s\n' "$legacy_pid" "$(date +%s)" "$WORK" > "$CI_SLOT_STATE_DIR/queue/000000000001"
+  hold_as b 6 --priority merge
+  queued b
+  "$SLOT" status | grep -q "legacy legacy  ("
+  touch "$WORK/release-a"
+  stays_absent "$WORK/b.started"
+  kill "$legacy_pid"
+  wait_for "$WORK/b.started"
+}
+
+@test "an unknown priority is a usage error" {
+  run "$SLOT" run --priority urgent -- true
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"merge high normal bulk"* ]]
+}
+
+@test "the history records the class each step asked for" {
+  "$SLOT" run --priority bulk -- true
+  grep -q '"priority":"bulk"' "$CI_SLOT_STATE_DIR/history.jsonl"
+}
+
 @test "a step heavier than the whole capacity runs alone instead of waiting forever" {
   run "$SLOT" run -w 50 -- true
   [ "$status" -eq 0 ]

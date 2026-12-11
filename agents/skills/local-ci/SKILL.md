@@ -33,6 +33,10 @@ it and reuse the idea, not the file.
 - Under `CI_SLOT_HELD` (the whole `bin/local-ci` started under
   `ci-slot run`), inner steps run without waiting again: `ci-slot`
   already does it.
+- `bin/local-ci` never sets a priority itself: its steps inherit
+  `CI_SLOT_PRIORITY` from the caller. Only a script whose status
+  gates a deploy (the merge commit's run of `bin/local-merge-pr`)
+  sets `CI_SLOT_PRIORITY=merge` around its `bin/local-ci` call.
 
 ## Timeouts
 

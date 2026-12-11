@@ -161,6 +161,12 @@ cannot see.
 - Weight: the cores the step keeps busy (rspec workers, about 3 per
   simulator, 1 for a lint). `ci-slot status` shows what runs and what
   waits
+- Priority: `CI_SLOT_PRIORITY` (or `--priority`) puts a step ahead of
+  the lower classes, never stopping one running. `merge` is for
+  scripts whose status gates a deploy only; `high` for a bugfix or
+  internal tooling someone waits for; `bulk` for work started in a
+  fan-out (`/start --bulk`); `normal` otherwise. A step waiting
+  10 min moves up one class, up to `high`
 - A new or changed timeout in a project's `local-ci` leaves the wait
   out with `ci-slot run --timeout`, and reads it with `--wait-file`
   only to record it; a working hand-rolled one stays until its step
