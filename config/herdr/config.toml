@@ -63,3 +63,11 @@ command = "$HOME/dotfiles/bin/ai-usage popup"
 description = "usage des abonnements IA"
 width = 108
 height = 24
+
+[[keys.command]]
+key = "prefix+t"
+type = "popup"
+command = "htop"
+description = "htop"
+width = "90%"
+height = "85%"
