@@ -4,7 +4,7 @@ jobs:
   cve-watch:
     schedule: "10 * * * *"
     catch_up: 1h
-    precheck: bin/cve-watch --trust-version-command ~/work/freebox-delta-vm
+    precheck: bin/cve-watch --trust-version-command ~/work/freebox-delta-vm --exclude ~/work/dinum/very_ansible
     precheck_timeout: 2m
     prompt_file: .ags/cve-watch.md
 
