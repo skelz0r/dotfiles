@@ -85,6 +85,8 @@ A step waits while the 1 minute load stays above CI_SLOT_MAX_LOAD, so
 heavy work started outside ci-slot (Xcode builds, dev servers) is
 counted too.
 
+status reads the state without the lock and never waits.
+
 Environment:
   CI_SLOT_CAPACITY     Total weight (default: 7/8 of the cores)
   CI_SLOT_MAX_LOAD     1 minute load above which nothing starts
@@ -208,24 +210,23 @@ release_lock() {
   break_lock_of "$$"
 }
 
-field() {
-  local key value
-  {
-    while IFS='=' read -r key value; do
-      [[ "$key" != "$2" ]] || { printf '%s\n' "$value"; return 0; }
-    done < "$1"
-  } 2> /dev/null || true
-}
-
 load_entry() {
   ENTRY_PID=""
   ENTRY_WEIGHT=0
+  ENTRY_DECLARED=""
+  ENTRY_NAME=""
+  ENTRY_SINCE=""
+  ENTRY_CWD=""
   local key value
   {
     while IFS='=' read -r key value; do
       case "$key" in
         pid) ENTRY_PID="$value" ;;
         weight) [[ ! "$value" =~ ^[0-9]+$ ]] || ENTRY_WEIGHT="$value" ;;
+        declared) ENTRY_DECLARED="$value" ;;
+        name) ENTRY_NAME="$value" ;;
+        since) [[ ! "$value" =~ ^[0-9]+$ ]] || ENTRY_SINCE="$value" ;;
+        cwd) ENTRY_CWD="$value" ;;
       esac
     done < "$1"
   } 2> /dev/null || return 1
@@ -607,34 +608,36 @@ run_command() {
   exit "$status"
 }
 
-print_entry() {
-  local weight declared observed=""
-  weight="$(field "$1" weight)"
-  declared="$(field "$1" declared)"
-  [[ -z "$declared" || "$declared" == "$weight" ]] || observed="  [observed, declared $declared]"
-  printf '  %3s  %5ss  pid %-7s %s  (%s)%s\n' "$weight" "$(($2 - $(field "$1" since)))" \
-    "$(field "$1" pid)" "$(field "$1" name)" "$(field "$1" cwd)" "$observed"
+LISTED_WEIGHT=0
+LISTED_LINES=""
+
+list_live_entries() {
+  local entry observed now
+  now="$(date +%s)"
+  LISTED_WEIGHT=0
+  LISTED_LINES=""
+  for entry in "$1"/*; do
+    [[ -f "$entry" ]] || continue
+    load_entry "$entry" && alive "$ENTRY_PID" || continue
+    LISTED_WEIGHT=$((LISTED_WEIGHT + ENTRY_WEIGHT))
+    observed=""
+    [[ -z "$ENTRY_DECLARED" || "$ENTRY_DECLARED" == "$ENTRY_WEIGHT" ]] || observed="  [observed, declared $ENTRY_DECLARED]"
+    printf -v LISTED_LINES '%s  %3s  %5ss  pid %-7s %s  (%s)%s\n' "$LISTED_LINES" "$ENTRY_WEIGHT" \
+      "$((now - ${ENTRY_SINCE:-$now}))" "$ENTRY_PID" "$ENTRY_NAME" "$ENTRY_CWD" "$observed"
+  done
 }
 
 status_command() {
-  mkdir -p "$HOLDERS_DIR" "$QUEUE_DIR"
-  take_lock
-  drop_dead_entries
-  release_lock
-
-  local now entry
-  now="$(date +%s)"
-  echo "capacity: $(capacity), in use: $(used_weight), load: $(load_1min) (max $(max_load))"
+  local running running_weight
+  list_live_entries "$HOLDERS_DIR"
+  running="$LISTED_LINES"
+  running_weight="$LISTED_WEIGHT"
+  list_live_entries "$QUEUE_DIR"
+  echo "capacity: $(capacity), in use: $running_weight, load: $(load_1min) (max $(max_load))"
   echo "running:"
-  for entry in "$HOLDERS_DIR"/*; do
-    [[ -f "$entry" ]] || continue
-    print_entry "$entry" "$now"
-  done
+  printf '%s' "$running"
   echo "waiting:"
-  for entry in "$QUEUE_DIR"/*; do
-    [[ -f "$entry" ]] || continue
-    print_entry "$entry" "$now"
-  done
+  printf '%s' "$LISTED_LINES"
 }
 
 case "${1:-}" in

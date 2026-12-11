@@ -190,6 +190,24 @@ stays_absent() {
   [ "$status" -eq 0 ]
 }
 
+@test "status answers at once while another run holds the lock" {
+  sleep 60 &
+  local holder=$!
+  mkdir -p "$CI_SLOT_STATE_DIR/lock"
+  touch "$CI_SLOT_STATE_DIR/lock/owner.$holder"
+  finishes_within 5 "$SLOT" status
+  kill "$holder"
+}
+
+@test "status hides the runs that died without giving their room back" {
+  hold a 4
+  wait_for "$WORK/a.started"
+  kill -9 "$(cat "$WORK/a.pid")"
+  run "$SLOT" status
+  [[ "$output" == *"in use: 0"* ]]
+  [[ "$output" != *" a  ("* ]]
+}
+
 @test "a run that fails before waiting leaves no room taken" {
   run "$SLOT" run -w x -- true
   [ "$status" -eq 2 ]
