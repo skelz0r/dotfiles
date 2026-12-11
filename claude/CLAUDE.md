@@ -68,10 +68,16 @@ cannot see.
 - When rebasing, double check of you did not drop anything
 - Rebase a pull request onto the default branch only on a conflict,
   when GitHub requires it (`BEHIND`), when the branch needs something
-  that landed there (code, migration, schema) or is stacked, or when
-  asked. A branch merely behind is pushed and merged as is: the default
-  branch's CI checks the integration, and a catch-up rebase reruns the
-  whole CI for nothing, again at every merge when agents run in parallel
+  that landed there (code, migration, schema), or when asked. A branch
+  merely behind is pushed and merged as is: the default branch's CI
+  checks the integration, and a catch-up rebase reruns the whole CI for
+  nothing, again at every merge when agents run in parallel
+- In a stack of pull requests, fix a lower one with added commits: no
+  autosquash, amend nor force-push on any branch of the stack until the
+  whole stack is merged. Rewritten commits make the PRs above show them
+  twice and force a rebase cascade, each one rerunning the whole CI;
+  added commits reach the PRs above at merge time (merge commits, never
+  squash). Rebase only on a real conflict
 - Autosquash onto the merge base
   (`git rebase -i --autosquash $(git merge-base HEAD origin/<default>)`),
   never onto a freshly fetched default branch: that rebases the branch
