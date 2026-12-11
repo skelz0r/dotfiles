@@ -324,8 +324,63 @@ Before approving, check that the head is still the triaged one
 triage the new commits (step 1, delta since the triaged head), repost
 the item `waiting` with the same options and say so in its first line.
 
+### What the review posts
+
+The inbox answer carries the option clicked, a verdict on each decision
+and point of the item, and sometimes a free text. That answer is the
+only source of what gets posted, and it is never echoed: no « D1 · »
+labels, no list of verdicts, no « : ok ». On datagouv/relais#111 an
+approval went out with the free text and every « D<n> · … : ok » line
+as its body.
+
+- Every verdict OK, no remark: the review has no body at all
+  (`gh pr review <PR> --approve`). A free text that only acknowledges
+  (« très bien », « ok », « nickel ») is a word to the session, not a
+  review body.
+- A verdict carrying a remark or a change: one inline comment per such
+  point, anchored on the lines of its permalink on the item
+  (`…/blob/<sha>/<path>#L12-L17` gives `<path>:12-17`, `#L6` gives
+  `<path>:6`). Points sharing an anchor make one comment. A point
+  without permalink, or whose lines are outside the hunks of `gh pr
+  diff` (GitHub refuses the whole review then), goes in the body with
+  its link. Plus a short body in the language of the pull request,
+  human prose that says in a sentence or two what the review asks and
+  what is not blocking. A free text that is a remark on the whole pull
+  request feeds the body too.
+- A remark or change asked without its text (a non-OK verdict alone, or
+  « Demander des changements sur D<n> » with nothing written): draft it
+  from the point's concern as the item states it, as what is wrong and
+  why (never the triage's « Proposé : … »). The user never read those
+  words, so post nothing yet: write the drafts to files in the
+  scratchpad, repost the item `waiting` with them in its description
+  and the options « Poster cette review » and « Approuver sans
+  commentaire ».
+
+From `manual-review-pr/comment.md` apply the style, layout, links at
+the head and leak check, not its wait for a go: the click is the go.
+The user's remark stays close to their words (spelling, a link to the
+code, the language of the pull request), never rewritten into another
+claim. Post everything as one review pinned to the head with
+`post-review` of `manual-review-pr`, after reading its `--dry-run` back:
+
+```bash
+~/.claude/skills/manual-review-pr/scripts/post-review \
+  <owner/repo> <n> <EVENT> <body-file> \
+  "<path>:<start>-<end>=<comment-file>" …
+```
+
+The event follows the verdicts and the option clicked: an approve
+option with non-blocking remarks is `APPROVE`; « Demander des
+changements sur D<n> », or a verdict saying a point must change before
+merging, is `REQUEST_CHANGES`, never merged; remarks without any
+approve or change option are `COMMENT`. An approve option clicked with
+a verdict that blocks the merge contradicts itself: post nothing and
+repost the item `waiting` asking which one holds.
+
+### The options
+
 - « Approuver et merger » is the user's word to approve and merge:
-  1. `gh pr review <PR> --approve`;
+  1. the approval, as « What the review posts » states;
   2. `gh pr checks <PR>` exits 0 (every check passed or skipped; 8
      means pending, 1 failing, except « no checks reported » on a
      repository without CI, which counts as green);
@@ -346,12 +401,16 @@ the item `waiting` with the same options and say so in its first line.
   pas mergée : <raison> » (checks failing or pending, merge state,
   error of `gh pr merge`) and it offers « Merger » to retry.
 - « Approuver seulement » is the user's word to approve on GitHub:
-  `gh pr review <PR> --approve`, then archive the item and end the
-  session (below). Nothing else is posted.
-- « Demander des changements sur D<n> » is the user's word to post
-  `gh pr review <PR> --request-changes` with the text of D<n> as the
-  item states it, then keep the item `waiting` (« Changements demandés
+  the approval, as « What the review posts » states, then archive the
+  item and end the session (below), without merging.
+- « Demander des changements sur D<n> » is the user's word to post a
+  `REQUEST_CHANGES` review on D<n>, written as « What the review
+  posts » states, then keep the item `waiting` (« Changements demandés
   le … ») and the session open for the author's answer.
+- « Poster cette review » posts the drafted files exactly as the item
+  showed them, with the event of the option first clicked, then follows
+  that option (merge, archive or `waiting`). « Approuver sans
+  commentaire » approves with no body and archives.
 - A condition on « Approuver, merger après … »: approve, then merge
   only once the condition is visibly met on the pull request (the
   author or the person named says so); until then the item stays
@@ -377,7 +436,7 @@ the user ran the skill by hand in a tab of their own, archive without
 removed in step 6 and the session never wrote in the clone, so there is
 nothing to `/cleanup`; check `git worktree list` holds no `review-pr-<n>`
 before closing, and remove it as step 6 says if it does.
-When `gh pr review --approve` fails, keep the item `waiting` with the
+When the review fails to post, keep the item `waiting` with the
 error in its description and the session open.
 
 Whatever closes the item (an option, the PR merged without the user),
