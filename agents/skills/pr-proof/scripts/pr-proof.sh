@@ -187,7 +187,7 @@ MEDIA_URL='https://github\.com/user-attachments/[^ )"]+'
 
 check_body() {
   local sha="$1" pr="$2" first length description duplicated red
-  first=$(grep -vF -- "$MARKER" "$BODY_FILE" | grep -m1 -v '^[[:space:]]*$' || true)
+  first=$(grep -m1 -v '^[[:space:]]*$' < <(grep -vF -- "$MARKER" "$BODY_FILE") || true)
   [[ "$first" =~ ^Proof\ at\ \[${sha:0:9}\]\(https://github\.com/[^/]+/[^/]+/commit/${sha}\) ]] \
     || die "first line must start with: Proof at [${sha:0:9}](https://github.com/$REPO/commit/$sha)"
   length=$(visible_text_length "$BODY_FILE")

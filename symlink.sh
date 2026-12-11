@@ -54,7 +54,7 @@ update_below_cut() {
   $DRY_RUN && return 0
   tmp=$(mktemp)
   head -n "$keep" "$target" > "$tmp"
-  startline=$(sed '1!G;h;$!d' "$name" | grep -n -m1 "$CUT_STRING" | sed "s/:.*//" || true)
+  startline=$(grep -n -m1 "$CUT_STRING" < <(sed '1!G;h;$!d' "$name") | sed "s/:.*//" || true)
   if [[ -n "$startline" ]]; then
     tail -n "$startline" "$name" >> "$tmp"
   else

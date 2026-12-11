@@ -21,7 +21,7 @@ fi
 name=$(basename "$PWD" | tr . -)
 
 server_running() {
-  herdr status server 2>/dev/null | grep -q '^status: running'
+  grep -q '^status: running' < <(herdr status server 2>/dev/null)
 }
 
 ensure_server() {

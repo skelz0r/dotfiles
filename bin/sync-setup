@@ -55,7 +55,7 @@ fi
 API_KEY=$(grep '<apikey>' "$CONFIG_DIR/config.xml" | sed 's/.*<apikey>\(.*\)<\/apikey>.*/\1/')
 DEVICE_ID=$(grep '<device id=' "$CONFIG_DIR/config.xml" | head -1 | sed 's/.*id="\([^"]*\)".*/\1/')
 
-if curl -s -H "X-API-Key: $API_KEY" http://127.0.0.1:8384/rest/config/folders | grep -q '"id":"share"'; then
+if grep -q '"id":"share"' < <(curl -s -H "X-API-Key: $API_KEY" http://127.0.0.1:8384/rest/config/folders); then
   echo -e "${GREEN}✓${NC} Folder 'share' already configured"
 else
   echo -e "${YELLOW}Configuring 'share' folder...${NC}"

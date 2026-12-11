@@ -33,7 +33,7 @@ BUILD_OUTPUT=$(_srun-build "$PROJECT" simulator)
 BUNDLE_ID=$(echo "$BUILD_OUTPUT" | tail -2 | head -1)
 LOCAL_APP_PATH=$(echo "$BUILD_OUTPUT" | tail -1)
 
-if ! xcrun simctl list devices booted | grep -q "Booted"; then
+if ! grep -q "Booted" < <(xcrun simctl list devices booted); then
   echo "Booting simulator..."
   SIM_ID=$(xcrun simctl list devices available | grep "iPhone" | head -1 | grep -oE '[A-F0-9-]{36}')
   xcrun simctl boot "$SIM_ID"
