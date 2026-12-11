@@ -11,6 +11,8 @@ set -euo pipefail
 RED='\033[0;31m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
+BOLD='\033[1m'
+DIM='\033[2m'
 NC='\033[0m'
 
 STATE_DIR="${CI_SLOT_STATE_DIR:-$HOME/.local/state/ci-slot}"
@@ -49,8 +51,10 @@ room for it, by priority then in arrival order.
 Commands:
   run [OPTIONS] -- COMMAND...   Wait for room, run COMMAND, give the room
                                 back when it exits; exits with its status
-  status                        Print the capacity, the running steps and
-                                the waiting ones
+  status [--human]              Print the capacity, the running steps and
+                                the waiting ones; --human (-H) for a
+                                person: durations in minutes, worktrees
+                                instead of paths, queue positions
   capacity                      Print the capacity
 
 Options of run:
@@ -738,7 +742,76 @@ list_live_entries() {
   done
 }
 
+human_duration() {
+  local seconds="$1"
+  if ((seconds >= 3600)); then
+    printf '%dh%02dm' "$((seconds / 3600))" "$((seconds % 3600 / 60))"
+  elif ((seconds >= 60)); then
+    printf '%dm%02ds' "$((seconds / 60))" "$((seconds % 60))"
+  else
+    printf '%ds' "$seconds"
+  fi
+}
+
+human_place() {
+  local cwd="$1"
+  if [[ "$cwd" =~ /([^/]+)/worktrees/([^/]+) ]]; then
+    echo "${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
+  else
+    echo "${cwd/#$HOME/~}"
+  fi
+}
+
+human_section() {
+  local title="$1" dir="$2" numbered="$3" now entry width=4 index
+  local -a cores=() elapsed=() classes=() names=() places=()
+  now="$(date +%s)"
+  for entry in "$dir"/*; do
+    [[ -f "$entry" ]] || continue
+    load_entry "$entry" && alive "$ENTRY_PID" || continue
+    if [[ -z "$ENTRY_DECLARED" || "$ENTRY_DECLARED" == "$ENTRY_WEIGHT" ]]; then
+      cores+=("$ENTRY_WEIGHT")
+    else
+      cores+=("$ENTRY_WEIGHT/$ENTRY_DECLARED")
+    fi
+    elapsed+=("$(human_duration "$((now - ${ENTRY_SINCE:-$now}))")")
+    classes+=("$(priority_of_ticket "$entry")")
+    names+=("$ENTRY_NAME")
+    places+=("$(human_place "$ENTRY_CWD")")
+    ((${#ENTRY_NAME} <= width)) || width="${#ENTRY_NAME}"
+  done
+  echo
+  echo -e "${BOLD}$title (${#names[@]})${NC}"
+  ((${#names[@]} > 0)) || { echo "  none"; return 0; }
+  printf "${DIM}%s%5s  %8s  %-6s  %-${width}s  %s${NC}\n" "$([[ "$numbered" == true ]] && echo "   # " || echo "  ")" cores for class step worktree
+  for index in "${!names[@]}"; do
+    [[ "$numbered" != true ]] || printf '%4s ' "$((index + 1))"
+    [[ "$numbered" == true ]] || printf '  '
+    printf "%5s  %8s  %-6s  %-${width}s  ${DIM}%s${NC}\n" "${cores[$index]}" "${elapsed[$index]}" \
+      "${classes[$index]}" "${names[$index]}" "${places[$index]}"
+  done
+}
+
+human_status() {
+  local load limit verdict=""
+  [[ -t 1 ]] || { BOLD="" DIM="" NC=""; YELLOW=""; }
+  load="$(load_1min)"
+  limit="$(max_load)"
+  ! load_too_high || verdict="  ${YELLOW}load above max: nothing new starts${NC}"
+  list_live_entries "$HOLDERS_DIR"
+  echo -e "${BOLD}$LISTED_WEIGHT/$(capacity) cores in use${NC}, load $load (max $limit)$verdict"
+  human_section "Running" "$HOLDERS_DIR" false
+  human_section "Waiting, in queue order" "$QUEUE_DIR" true
+  echo
+  echo -e "${DIM}cores a/b: admitted with a learned from past runs, b declared${NC}"
+}
+
 status_command() {
+  case "${1:-}" in
+    -H | --human) human_status; return ;;
+    "") ;;
+    *) die_usage "Unknown option of status: $1" ;;
+  esac
   local running running_weight
   list_live_entries "$HOLDERS_DIR"
   running="$LISTED_LINES"
@@ -753,7 +826,7 @@ status_command() {
 
 case "${1:-}" in
   run) shift; run_command "$@" ;;
-  status) status_command ;;
+  status) shift; status_command "$@" ;;
   capacity) capacity ;;
   -h | --help) usage ;;
   "") usage >&2; exit 2 ;;
