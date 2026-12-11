@@ -19,6 +19,10 @@ QUEUE_DIR="$STATE_DIR/queue"
 OBSERVED_DIR="$STATE_DIR/observed"
 LOCK_DIR="$STATE_DIR/lock"
 POLL_SECONDS="${CI_SLOT_POLL_SECONDS:-1}"
+QUEUE_RANKS_PER_POLL=8
+FAR_POLL_MAX_FACTOR=15
+LOCK_FIRST_PAUSE_MILLIS=50
+LOCK_MAX_PAUSE_MILLIS=500
 WAITING_NOTICE_SECONDS=60
 OBSERVED_SMOOTHING_PERCENT=30
 OBSERVED_MIN_SAMPLES=3
@@ -85,7 +89,10 @@ A step waits while the 1 minute load stays above CI_SLOT_MAX_LOAD, so
 heavy work started outside ci-slot (Xcode builds, dev servers) is
 counted too.
 
-status reads the state without the lock and never waits.
+Only the steps that the room could take check it every poll; the ones
+further back check less often the further back they are (up to 15
+polls apart), so hundreds of waiting steps stay cheap. status reads
+the state without the lock and never waits.
 
 Environment:
   CI_SLOT_CAPACITY     Total weight (default: 7/8 of the cores)
@@ -153,7 +160,25 @@ alive() {
   kill -0 "$1" 2> /dev/null
 }
 
-LOCK_WITHOUT_PID_ABANDONED_AFTER_POLLS=40
+LOCK_WITHOUT_PID_ABANDONED_AFTER_MILLIS=2000
+
+millis_of_seconds() {
+  local whole fraction
+  if [[ "$1" =~ ^([0-9]*)(\.([0-9]*))?$ ]]; then
+    whole="${BASH_REMATCH[1]:-0}"
+    fraction="${BASH_REMATCH[3]}000"
+    echo $((10#$whole * 1000 + 10#${fraction:0:3}))
+  else
+    echo 1000
+  fi
+}
+
+pause_millis() {
+  local millis=$(($1 + RANDOM % ($1 / 4 + 1))) fraction
+  printf -v fraction '%03d' $((millis % 1000))
+  sleep "$((millis / 1000)).$fraction" &
+  wait "$!" || true
+}
 
 lock_identity() {
   ls -di "$LOCK_DIR" 2> /dev/null | awk '{print $1}'
@@ -175,7 +200,7 @@ break_lock_of() {
 
 take_lock() {
   mkdir -p "$STATE_DIR"
-  local owner identity seen_without_pid="" polls_without_pid=0
+  local owner identity seen_without_pid="" waited_without_pid=0 pause="$LOCK_FIRST_PAUSE_MILLIS"
   while true; do
     if mkdir "$LOCK_DIR" 2> /dev/null; then
       : 2> /dev/null > "$LOCK_DIR/owner.$$" && return 0
@@ -184,7 +209,7 @@ take_lock() {
     owner="$(lock_owner)"
     [[ "$owner" != "$$" ]] || return 0
     if [[ -n "$owner" ]]; then
-      polls_without_pid=0
+      waited_without_pid=0
       if ! alive "$owner"; then
         break_lock_of "$owner"
         continue
@@ -193,16 +218,18 @@ take_lock() {
       identity="$(lock_identity || true)"
       if [[ -z "$identity" || "$identity" != "$seen_without_pid" ]]; then
         seen_without_pid="$identity"
-        polls_without_pid=0
+        waited_without_pid=0
       fi
-      polls_without_pid=$((polls_without_pid + 1))
-      if ((polls_without_pid >= LOCK_WITHOUT_PID_ABANDONED_AFTER_POLLS)); then
+      if ((waited_without_pid >= LOCK_WITHOUT_PID_ABANDONED_AFTER_MILLIS)); then
         rm -rf "$LOCK_DIR"
-        polls_without_pid=0
+        waited_without_pid=0
         continue
       fi
+      waited_without_pid=$((waited_without_pid + pause))
     fi
-    sleep 0.05
+    pause_millis "$pause"
+    pause=$((pause * 2))
+    ((pause <= LOCK_MAX_PAUSE_MILLIS)) || pause="$LOCK_MAX_PAUSE_MILLIS"
   done
 }
 
@@ -259,6 +286,8 @@ ROOM_HAS_DEAD_ENTRY=2
 
 room_for_ticket() {
   local used=0 ahead=0 entry found=false
+  QUEUE_RANK=0
+  BEYOND_ROOM=false
   for entry in "$HOLDERS_DIR"/*; do
     [[ -f "$entry" ]] || continue
     load_entry "$entry" || continue
@@ -270,12 +299,24 @@ room_for_ticket() {
     load_entry "$entry" || continue
     alive "$ENTRY_PID" || return "$ROOM_HAS_DEAD_ENTRY"
     ahead=$((ahead + ENTRY_WEIGHT))
+    QUEUE_RANK=$((QUEUE_RANK + 1))
     [[ "${entry##*/}" != "$TICKET" ]] || { found=true; break; }
   done
   [[ "$found" == true ]] || return "$ROOM_FULL"
-  ((used + ahead <= CAPACITY)) || return "$ROOM_FULL"
+  ((used + ahead <= CAPACITY)) || { BEYOND_ROOM=true; return "$ROOM_FULL"; }
   { ((used == 0 && ahead == WEIGHT)) || ! load_too_high; } || return "$ROOM_FULL"
   return "$ROOM_FITS"
+}
+
+next_poll_millis() {
+  local poll
+  poll="$(millis_of_seconds "$POLL_SECONDS")"
+  ((poll >= 1)) || poll=1
+  NEXT_POLL_MILLIS="$poll"
+  [[ "$BEYOND_ROOM" == true ]] || return 0
+  NEXT_POLL_MILLIS=$((poll * QUEUE_RANK / QUEUE_RANKS_PER_POLL))
+  ((NEXT_POLL_MILLIS >= poll)) || NEXT_POLL_MILLIS="$poll"
+  ((NEXT_POLL_MILLIS <= poll * FAR_POLL_MAX_FACTOR)) || NEXT_POLL_MILLIS=$((poll * FAR_POLL_MAX_FACTOR))
 }
 
 next_ticket() {
@@ -511,7 +552,9 @@ try_acquire() {
   ((room != ROOM_FULL)) || return 1
   take_lock
   drop_dead_entries
-  if room_for_ticket; then
+  room="$ROOM_FITS"
+  room_for_ticket || room=$?
+  if ((room == ROOM_FITS)); then
     mv "$QUEUE_DIR/$TICKET" "$HOLDERS_DIR/$TICKET"
     HOLDING=true
   fi
@@ -537,7 +580,8 @@ wait_for_room() {
       echo -e "${YELLOW}[ci-slot]${NC} $NAME waits for $WEIGHT of $CAPACITY (in use: $(used_weight), load: $(load_1min)), see ci-slot status" >&2
       notified_at="$(date +%s)"
     fi
-    sleep "$POLL_SECONDS"
+    next_poll_millis
+    pause_millis "$NEXT_POLL_MILLIS"
   done
 
   [[ -z "$WAIT_FILE" ]] || echo "$started $(date +%s)" > "$WAIT_FILE"
