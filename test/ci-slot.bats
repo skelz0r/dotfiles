@@ -177,10 +177,21 @@ stays_absent() {
 @test "nothing new starts while the load of the machine is too high" {
   export CI_SLOT_MAX_LOAD=8
   stub sysctl 'case "$*" in *loadavg*) echo "{ 20.00 18.00 15.00 }" ;; *) echo 4 ;; esac'
-  hold a 2
+  hold a 3
   wait_for "$WORK/a.started"
   hold b 2
   stays_absent "$WORK/b.started"
+}
+
+@test "a high load lets steps fill a quarter of the capacity, never one step at a time" {
+  export CI_SLOT_MAX_LOAD=8
+  stub sysctl 'case "$*" in *loadavg*) echo "{ 20.00 18.00 15.00 }" ;; *) echo 4 ;; esac'
+  hold a 1
+  wait_for "$WORK/a.started"
+  hold b 1
+  wait_for "$WORK/b.started"
+  hold c 1
+  wait_for "$WORK/c.started"
 }
 
 @test "a high load never blocks a step when nothing else runs" {

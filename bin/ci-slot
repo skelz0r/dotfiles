@@ -21,6 +21,7 @@ LOCK_DIR="$STATE_DIR/lock"
 POLL_SECONDS="${CI_SLOT_POLL_SECONDS:-1}"
 QUEUE_RANKS_PER_POLL=8
 FAR_POLL_MAX_FACTOR=15
+LOAD_GUARD_FLOOR_DIVISOR=4
 LOCK_FIRST_PAUSE_MILLIS=50
 LOCK_MAX_PAUSE_MILLIS=500
 WAITING_NOTICE_SECONDS=60
@@ -87,7 +88,8 @@ look lighter than they are).
 
 A step waits while the 1 minute load stays above CI_SLOT_MAX_LOAD, so
 heavy work started outside ci-slot (Xcode builds, dev servers) is
-counted too.
+counted too, unless the steps running use under a quarter of the
+capacity: a high load never brings ci-slot down to one step at a time.
 
 Only the steps that the room could take check it every poll; the ones
 further back check less often the further back they are (up to 15
@@ -304,7 +306,7 @@ room_for_ticket() {
   done
   [[ "$found" == true ]] || return "$ROOM_FULL"
   ((used + ahead <= CAPACITY)) || { BEYOND_ROOM=true; return "$ROOM_FULL"; }
-  { ((used == 0 && ahead == WEIGHT)) || ! load_too_high; } || return "$ROOM_FULL"
+  { ((used * LOAD_GUARD_FLOOR_DIVISOR < CAPACITY)) || ! load_too_high; } || return "$ROOM_FULL"
   return "$ROOM_FITS"
 }
 
