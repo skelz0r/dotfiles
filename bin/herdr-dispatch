@@ -63,6 +63,11 @@ Commands:
   run AGENT|PANE_ID          Process a queue (started detached by enqueue)
   status                     List jobs as TSV: job_id, workspace_id, agent,
                              state (queued|sending|sent|failed), error
+  start-main --workspace ID [--dry-run]
+                             Start the -main of this workspace in its tab 1
+                             when none runs; prints kept, started or would
+                             start NAME (exit 3: no tab 1, or a send to it
+                             is running)
   workspace-for PATH         Print the id of the workspace whose tab 1
                              first pane has PATH as cwd (~ is Home)
   version                    Print the script version and its job format
@@ -725,6 +730,43 @@ print_status() {
   done
 }
 
+start_main() {
+  local workspace_id="" dry_run=false label agent status job_dir queue_lock error
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --workspace) [[ $# -ge 2 ]] || fail_usage "--workspace needs an id"; workspace_id="$2"; shift 2 ;;
+      --dry-run) dry_run=true; shift ;;
+      *) fail_usage "unknown start-main argument: $1" ;;
+    esac
+  done
+  [[ "$workspace_id" =~ $WORKSPACE_ID_PATTERN ]] || fail_usage "start-main needs --workspace ID"
+  status=0
+  label="$(workspace_label "$workspace_id")" || status=$?
+  [[ "$status" -eq 0 ]] || exit "$status"
+  first_tab_id "$workspace_id" > /dev/null || { echo "no tab 1"; exit 3; }
+  status=0
+  agent="$(main_agent_for "$workspace_id" "$label")" || status=$?
+  [[ "$status" -eq 0 ]] || exit "$status"
+  if [[ "$(agent_field "$agent" workspace_id || true)" == "$workspace_id" ]]; then
+    echo "kept $agent"
+    return
+  fi
+  if $dry_run; then
+    echo "would start $agent"
+    return
+  fi
+  queue_lock="$(lock_name "$agent")"
+  acquire_lock "$queue_lock" || { echo "a send to $agent is running"; exit 3; }
+  job_dir="$(mktemp -d "${TMPDIR:-/tmp}/herdr-dispatch-start-main.XXXXXX")"
+  status=0
+  start_agent "$job_dir" "$workspace_id" "$agent" "$label" || status=$?
+  release_lock "$queue_lock"
+  error="$(cat "$job_dir/error" 2> /dev/null || true)"
+  rm -rf "$job_dir"
+  [[ "$status" -eq 0 ]] || { echo "${error:-start of $agent failed}"; exit 1; }
+  echo "started $agent"
+}
+
 print_version() {
   printf 'herdr-dispatch %s\njob-format %s\n' "$VERSION" "$JOB_FORMAT"
 }
@@ -737,6 +779,7 @@ main() {
     enqueue) enqueue "$@" ;;
     run) [[ $# -eq 1 ]] || fail_usage "run takes an agent or a pane id"; run_queue "$1" ;;
     status) [[ $# -eq 0 ]] || fail_usage "status takes no argument"; print_status ;;
+    start-main) start_main "$@" ;;
     workspace-for) [[ $# -eq 1 ]] || fail_usage "workspace-for takes a path"; workspace_for "$1" || exit $? ;;
     version|--version) print_version ;;
     -h|--help|help) usage ;;

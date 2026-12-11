@@ -756,3 +756,13 @@ idle|Unknown account"
   assert_equal "$(prompts_of wS:p5)|$(prompts_of wS:p6)|$(starts)" "|idle|/clear
 idle|Right account|"
 }
+
+@test "start-main starts the missing -main of a workspace once, then keeps it" {
+  add_workspace wH 6 '📯 Heraldr'
+  run "$DISPATCH" start-main --workspace wH --dry-run
+  assert_equal "$status|$output|$(starts)" "0|would start heraldr-main|"
+  run "$DISPATCH" start-main --workspace wH
+  assert_equal "$status|$output|$(starts | cut -d' ' -f1)" "0|started heraldr-main|wH:p2"
+  run "$DISPATCH" start-main --workspace wH
+  assert_equal "$status|$output|$(starts | wc -l | tr -d ' ')" "0|kept heraldr-main|1"
+}

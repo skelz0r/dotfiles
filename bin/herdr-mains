@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+#
+# herdr-mains - Start the missing -main Claude of every herdr workspace
+#
+
+set -euo pipefail
+
+PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/.cargo/bin"
+export PATH
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m'
+
+DISPATCH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/herdr-dispatch"
+[[ -x "$DISPATCH" ]] || DISPATCH="$(command -v herdr-dispatch || true)"
+
+usage() {
+  cat << EOF
+Usage: $(basename "$0") [--dry-run] [WORKSPACE_ID...]
+
+Start a -main Claude in tab 1 of every herdr workspace that has none,
+the way herdr-dispatch starts one before a send (dclaude on the account
+of the folder, named after the workspace label). A workspace whose
+-main runs is left alone; so is one without a tab 1.
+
+Options:
+  --dry-run   List what would be started, start nothing
+  -h, --help  Show this help message
+
+Exit codes: 0 every workspace has its -main, 1 a start failed,
+2 usage or herdr unreadable.
+EOF
+}
+
+paint() {
+  local color="$1"
+  shift
+  if [[ -t 1 ]]; then
+    echo -e "${color}$*${NC}"
+  else
+    echo "$*"
+  fi
+}
+
+all_workspaces() {
+  herdr workspace list | plutil -extract result.workspaces json -o - - | python3 -I -c '
+import json, sys
+for workspace in json.load(sys.stdin):
+    print(workspace["workspace_id"])
+'
+}
+
+main() {
+  local dry_run=false workspaces=() workspace_id result status failed=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --dry-run) dry_run=true; shift ;;
+      -h|--help) usage; exit 0 ;;
+      -*) paint "$RED" "unknown option: $1" >&2; usage >&2; exit 2 ;;
+      *) workspaces+=("$1"); shift ;;
+    esac
+  done
+  [[ -x "$DISPATCH" ]] || { paint "$RED" "herdr-dispatch not found" >&2; exit 2; }
+  command -v herdr > /dev/null || { paint "$RED" "herdr not found" >&2; exit 2; }
+  if [[ "${#workspaces[@]}" -eq 0 ]]; then
+    while read -r workspace_id; do
+      workspaces+=("$workspace_id")
+    done < <(all_workspaces || { paint "$RED" "unreadable herdr workspaces" >&2; exit 2; })
+  fi
+
+  for workspace_id in "${workspaces[@]}"; do
+    status=0
+    if $dry_run; then
+      result="$("$DISPATCH" start-main --workspace "$workspace_id" --dry-run 2>&1)" || status=$?
+    else
+      result="$("$DISPATCH" start-main --workspace "$workspace_id" 2>&1)" || status=$?
+    fi
+    case "$status:$result" in
+      0:kept*) paint "$BLUE" "$workspace_id: $result" ;;
+      0:*) paint "$GREEN" "$workspace_id: $result" ;;
+      3:*) paint "$YELLOW" "$workspace_id: skipped, $result" ;;
+      *) paint "$RED" "$workspace_id: $result"; failed=1 ;;
+    esac
+  done
+  return "$failed"
+}
+
+main "$@"
