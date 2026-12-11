@@ -7,7 +7,7 @@
 #                stops at the first run that reports nothing new
 #   prompt-file  path to the review prompt (see references/prompt-template.md)
 #   effort       low | medium | high | xhigh   (default: xhigh)
-#   model        default: gpt-6-astra
+#   model        default: gpt-6.3-astra
 set -euo pipefail
 
 usage() {
@@ -26,7 +26,7 @@ done
 
 PROMPT_FILE=${1:?usage: codex-review.sh [--runs N] <prompt-file> [effort] [model]}
 EFFORT=${2:-xhigh}
-MODEL=${3:-gpt-6-astra}
+MODEL=${3:-gpt-6.3-astra}
 
 [[ "$RUNS" =~ ^[1-9][0-9]*$ ]] || { echo "--runs takes a positive number, got: $RUNS" >&2; exit 1; }
 
