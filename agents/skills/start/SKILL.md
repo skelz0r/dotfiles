@@ -271,9 +271,9 @@ says so. Everything above holds, with these changes.
     instead: proposed split into pull requests, open questions, and
     the offer of a `/grilling` round before planning further. Each
     question is `- Q<n>. <question>` followed by 2 to 6 options, the
-    recommended one first: the template refuses a question without
-    options, so a question only the user can answer offers its likely
-    answers and « Autre (je précise en texte libre) ». Drafts of
+    recommended one first, or by none when only the user can answer
+    it: the inbox then takes a free answer, so never add an « Autre »
+    option. Drafts of
     comments or issues the plan calls for are ready to paste;
   - right before posting, check nothing landed meanwhile: `git fetch`,
     `git log --all --since=<date given in the brief>` and `gh pr list
