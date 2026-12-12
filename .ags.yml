@@ -35,3 +35,10 @@ jobs:
     precheck: bin/workflow-metrics findings --new
     precheck_timeout: 5m
     prompt_file: .ags/workflow-improve.md
+
+  correction-watch:
+    schedule: "30 8 * * 2,5"
+    catch_up: 2d
+    precheck: bin/workflow-metrics corrections --new
+    precheck_timeout: 3m
+    prompt_file: .ags/correction-watch.md
