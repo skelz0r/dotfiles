@@ -165,7 +165,8 @@ inside the other inherits its variable, so herdr is checked first):
    otherwise `mktemp -t start-<name>`. Never inside the repository.
 
 4. Open the tab and launch everything in it, so the user can follow the
-   setup output. The command to run in it, passed as a single quoted
+   setup output. Starting more than one topic in this run: go through
+   the gate of Fan-out. The command to run in it, passed as a single quoted
    argument below:
 
    ```bash
@@ -206,7 +207,8 @@ inside the other inherits its variable, so herdr is checked first):
    tmux capture-pane -p -t "$W" | tail -25
    ```
 
-   On failure, show the error and stop: do not retry blindly.
+   On failure, show the error and stop: do not retry blindly. A tab
+   queued by `fanout-gate` is done polling (Fan-out).
 
    Once the session runs, post the topic to the navette inbox (load the
    `navette-inbox` skill), so it is not lost until `/cleanup` archives
@@ -314,16 +316,47 @@ says so. Everything above holds, with these changes.
 
 ## Fan-out
 
-When the caller starts several topics of the same kind at once (an
-audit or a review split into many worktrees, `--bulk`), their local
-CIs must not hold back the work someone waits for: step 4 prefixes
-the launch with `CI_SLOT_PRIORITY=bulk`, inherited by the session and
-every `ci-slot run` it starts, so their steps queue behind the normal
-ones and move up only after waiting.
+A fan-out is any caller starting more than one topic in the same run:
+`--bulk`, an ags job (`AGS_RUN_ID` set) handing an audit, a review or
+advisories to several worktrees, a loop over items. A single `/start`
+typed by the user is never one and never waits.
 
-```bash
-<setup script> <name> && cd "<worktree lookup>" && CI_SLOT_PRIORITY=bulk dclaude --brief-file <brief file>
-```
+The throughput of the machine is set by its cores: fifty sessions
+started together finish no sooner than ten, they all crawl, and the
+load fails flaky tests that rerun and lengthen the ci-slot queue (on
+11/12 a fan-out of ~50 sessions caused 95 % of the week's 182 h of
+ci-slot waits). So each session of a fan-out goes through
+`fanout-gate`: at most 10 active at once (`FANOUT_GATE_LIMIT`, set in
+the shell of the tabs), the others wait in their own tab, before
+their setup script, and start in launch order as a slot frees up.
+`fanout-gate --help` gives when a session stops counting (process
+gone, agent idle or blocked 15 min with no ci-slot step under its
+worktree, 4 h held) and when it counts again (back at work);
+`fanout-gate status` lists the active and waiting ones. Their local CIs also queue behind the normal ones with
+`CI_SLOT_PRIORITY=bulk`.
+
+Changes to the steps:
+
+- Step 3: save the brief under `~/.local/state/fanout-gate/briefs/`,
+  not in the scratchpad: a queued session reads it on admission,
+  possibly hours after the caller ended and its scratchpad went.
+- Step 4: write the command of step 4 into a launcher beside the
+  brief (`~/.local/state/fanout-gate/briefs/start-<name>.sh`), with
+  `exec` before `dclaude` and `CI_SLOT_PRIORITY=bulk` in front of it,
+  then run the launcher through the gate:
+
+  ```bash
+  fanout-gate run -n <name> -- bash <launcher>
+  ```
+
+- Step 5: a waiting tab never shows the Claude prompt. Poll until the
+  pane shows either the prompt or the `fanout-gate: queued` line, then
+  post the item right away; the worktree may not exist yet, so post
+  from `$PRIMARY_ROOT` (same `origin`, same team), the key derived
+  from the name. A setup failure of a queued session shows later in
+  its tab, not to the caller.
+- Report: the tabs started and the tabs queued, with
+  `fanout-gate status`.
 
 ## Report
 
