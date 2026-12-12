@@ -11,11 +11,11 @@
 
 set -euo pipefail
 
-PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/.cargo/bin"
+PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.bin:$HOME/.local/bin:$HOME/.cargo/bin"
 export PATH
 unset CDPATH
 
-VERSION="1.0.0"
+VERSION="1.0.1"
 JOB_FORMAT=1
 
 RED='\033[0;31m'
@@ -34,7 +34,7 @@ PROMPT_START_TIMEOUT_MS=10000
 STALLED_PROMPT_GRACE_MS=30000
 PIDLESS_LOCK_STALE_MINUTES=1
 START_TIMEOUT_MS="${HERDR_DISPATCH_START_TIMEOUT_MS:-60000}"
-DCLAUDE="$(dirname "$SELF")/dclaude"
+DCLAUDE="${HERDR_DISPATCH_DCLAUDE:-$(dirname "$SELF")/dclaude}"
 [[ -x "$DCLAUDE" ]] || DCLAUDE="$(command -v dclaude || true)"
 
 AGENT_NAME_PATTERN='^[a-z][a-z0-9_-]{0,31}$'
@@ -100,6 +100,8 @@ Exit codes: 0 ok, 1 herdr unreadable, 2 refused (usage, unknown or
 ambiguous target, empty prompt). Nothing is queued when refused.
 
 State: \$HERDR_DISPATCH_STATE_DIR (default ~/.local/state/herdr-dispatch).
+dclaude: \$HERDR_DISPATCH_DCLAUDE, else next to this script, else in PATH
+(~/.bin included, where the dotfiles install it).
 EOF
 }
 

@@ -596,7 +596,7 @@ idle|From the iPhone"
   printf 'x' | "$DISPATCH" enqueue --workspace wB --pane wB:pG > /dev/null
   run bash -c "'$DISPATCH' status 2> /dev/null"
   assert_equal "$(printf '%s\n' "$output" | awk -F '\t' '{ print NF }')" "5"
-  assert_equal "$("$DISPATCH" version)" "herdr-dispatch 1.0.0
+  assert_equal "$("$DISPATCH" version)" "herdr-dispatch 1.0.1
 job-format 1"
 }
 
@@ -773,4 +773,13 @@ idle|Right account|"
   run "$DISPATCH" start-main --workspace wS
   assert_equal "$status|$output" "0|started navette-main"
   assert_equal "$(cat "$FAKE_HERDR_WORLD/splits")" "pane split wS:p1 --direction down --cwd /work/navette --no-focus"
+}
+
+@test "a copy of the script outside the dotfiles starts a missing -main through the dclaude of ~/.bin" {
+  mkdir -p "$BATS_TEST_TMPDIR/heraldr" "$HOME/.bin"
+  cp "$REPO_ROOT/bin/herdr-dispatch" "$BATS_TEST_TMPDIR/heraldr/herdr-dispatch"
+  ln -s "$REPO_ROOT/bin/dclaude" "$HOME/.bin/dclaude"
+  printf 'From the iPhone' | "$BATS_TEST_TMPDIR/heraldr/herdr-dispatch" enqueue --workspace w1 --label '~' > /dev/null
+  wait_until 15 '[[ "$(job_states)" == "sent " ]]'
+  assert_equal "$(starts)" "w1:p2 --dangerously-skip-permissions --remote-control home—main"
 }
