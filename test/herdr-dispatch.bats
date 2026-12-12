@@ -567,12 +567,12 @@ idle|From ags"
   echo $$ > "$HERDR_DISPATCH_STATE_DIR/locks/home-main/pid"
   enqueue_main w1 '~' "From a newer copy"
   job="$(ls -d "$HERDR_DISPATCH_STATE_DIR"/jobs/*)"
-  echo 2 > "$job/format"
+  echo 3 > "$job/format"
   rm -rf "$HERDR_DISPATCH_STATE_DIR/locks/home-main"
   "$DISPATCH" run home-main
   assert_equal "$(job_states)" "failed "
   assert_equal "$(prompts_of home-main)" ""
-  assert_contains "$(dispatch_status | cut -f5)" "job format 2 unknown to herdr-dispatch"
+  assert_contains "$(dispatch_status | cut -f5)" "job format 3 unknown to herdr-dispatch"
 }
 
 @test "two copies of the script on the same state send to the same agent one after the other" {
@@ -595,9 +595,10 @@ idle|From the iPhone"
   add_agent wB:pG wB working
   printf 'x' | "$DISPATCH" enqueue --workspace wB --pane wB:pG > /dev/null
   run bash -c "'$DISPATCH' status 2> /dev/null"
-  assert_equal "$(printf '%s\n' "$output" | awk -F '\t' '{ print NF }')" "5"
-  assert_equal "$("$DISPATCH" version)" "herdr-dispatch 1.0.1
-job-format 1"
+  assert_equal "$(printf '%s\n' "$output" | awk -F '\t' '{ print NF }')" "7"
+  assert_equal "$("$DISPATCH" version)" "herdr-dispatch 1.1.0
+job-format 2
+protocol 1"
 }
 
 tab_world() {
@@ -782,4 +783,92 @@ idle|Right account|"
   printf 'From the iPhone' | "$BATS_TEST_TMPDIR/heraldr/herdr-dispatch" enqueue --workspace w1 --label '~' > /dev/null
   wait_until 15 '[[ "$(job_states)" == "sent " ]]'
   assert_equal "$(starts)" "w1:p2 --dangerously-skip-permissions --remote-control home—main"
+}
+
+sent_job() {
+  add_agent wB:pG wB idle
+  printf 'Question' | "$DISPATCH" enqueue --workspace wB --pane wB:pG --keep-context
+}
+
+@test "an answer stored for a job is read back as written and marks the job answered" {
+  job="$(sent_job)"
+  wait_until 15 '[[ "$(job_states)" == "sent " ]]'
+  assert_equal "$(dispatch_status | cut -f6,7)" "	send"
+  printf 'Short summary\n\nThe **full** answer\n' | "$DISPATCH" answer "$job"
+  assert_equal "$("$DISPATCH" read-answer "$job")" "Short summary
+
+The **full** answer"
+  assert_equal "$(dispatch_status | cut -f1,4,6,7)" "$job	sent	answered	send"
+}
+
+@test "an answer runs the answered hook with the job, and its failure keeps the answer" {
+  job="$(sent_job)"
+  mkdir -p "$HERDR_DISPATCH_STATE_DIR/hooks"
+  cat > "$HERDR_DISPATCH_STATE_DIR/hooks/answered" << 'HOOK'
+#!/usr/bin/env bash
+echo "$1 $(cat "$HERDR_DISPATCH_JOB_DIR/agent") $(head -n 1 "$HERDR_DISPATCH_JOB_DIR/answer")" >> "$BATS_TEST_TMPDIR/hooked"
+exit "${HOOK_STATUS:-0}"
+HOOK
+  chmod +x "$HERDR_DISPATCH_STATE_DIR/hooks/answered"
+  run bash -c "printf 'Done\n\nDetails' | '$DISPATCH' answer $job"
+  assert_equal "$status|$output|$(cat "$BATS_TEST_TMPDIR/hooked")" "0||$job wB:pG Done"
+  run bash -c "printf 'Again\n' | HOOK_STATUS=1 '$DISPATCH' answer $job"
+  assert_equal "$status|$("$DISPATCH" read-answer "$job")" "0|Again"
+  assert_contains "$output" "answer kept, answered hook failed"
+}
+
+@test "an answer without summary, for an unknown or malformed job, or missing, is refused" {
+  job="$(sent_job)"
+  run bash -c "printf '\nNo summary' | '$DISPATCH' answer $job"
+  assert_equal "$status|$output" "2|empty answer or no summary on the first line"
+  run bash -c "printf 'x' | '$DISPATCH' answer 20990101000000-000000000001-deadbeef"
+  assert_equal "$status|$output" "2|unknown job: 20990101000000-000000000001-deadbeef"
+  run bash -c "printf 'x' | '$DISPATCH' answer ../../etc"
+  assert_equal "$status|$output" "2|invalid job id: ../../etc"
+  run "$DISPATCH" read-answer "$job"
+  assert_equal "$status|$output" "2|no answer for $job"
+}
+
+@test "an answered job is kept a week after its answer, not an hour after its send" {
+  job="$(sent_job)"
+  wait_until 15 '[[ "$(job_states)" == "sent " ]]'
+  printf 'Answer\n' | "$DISPATCH" answer "$job"
+  touch -t "$(date -v-2H +%Y%m%d%H%M)" "$HERDR_DISPATCH_STATE_DIR/jobs/$job/state"
+  touch -t "$(date -v-6d +%Y%m%d%H%M)" "$HERDR_DISPATCH_STATE_DIR/jobs/$job/answer"
+  assert_equal "$(dispatch_status | cut -f1)" "$job"
+  touch -t "$(date -v-8d +%Y%m%d%H%M)" "$HERDR_DISPATCH_STATE_DIR/jobs/$job/answer"
+  assert_equal "$(dispatch_status)" ""
+}
+
+@test "a queued start starts the missing -main without sending it anything, shown as a start in status" {
+  add_workspace wH 6 'Heraldr'
+  run "$DISPATCH" enqueue --workspace wH --label Heraldr --start
+  assert_equal "$status" 0
+  wait_until 15 '[[ "$(job_states)" == "sent " ]]'
+  assert_equal "$(dispatch_status | cut -f1,3,4,7)" "$output	heraldr-main	sent	start"
+  assert_equal "$(starts | cut -d' ' -f1)|$(prompts_of heraldr-main)" "wH:p2|"
+}
+
+@test "a queued start waits behind a send to the -main and leaves a running -main as is" {
+  add_agent home-main w1 working
+  enqueue_main w1 '~' "Running request"
+  sleep 1.1
+  "$DISPATCH" enqueue --workspace w1 --label '~' --start > /dev/null
+  sleep 2
+  assert_equal "$(job_states)" "queued queued "
+  set_status home-main idle
+  wait_until 15 '[[ "$(job_states)" == "sent sent " ]]'
+  assert_equal "$(dispatch_status | cut -f7 | tr '\n' ' ')|$(starts)" "send start |"
+  assert_equal "$(prompts_of home-main)" "idle|/clear
+idle|Running request"
+}
+
+@test "a start of anything but a -main is refused without a job" {
+  for target in "--pane wB:pG" "--keep-context" "--home-cwd /tmp"; do
+    run bash -c "'$DISPATCH' enqueue --workspace wB --start $target"
+    assert_equal "$status" 2
+  done
+  run "$DISPATCH" enqueue --new-tab demo --start
+  assert_equal "$status" 2
+  assert_equal "$(job_states)" ""
 }

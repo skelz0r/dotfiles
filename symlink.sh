@@ -6,7 +6,7 @@
 set -euo pipefail
 
 CUT_STRING="DO NOT EDIT BELOW THIS LINE"
-SKIPPED_NAMES=(install.sh symlink.sh README.md CLAUDE.md config test agents claude gnupg git-hooks brew.list brew-cask.list brew.sh)
+SKIPPED_NAMES=(install.sh symlink.sh README.md CLAUDE.md config docs test agents claude gnupg git-hooks brew.list brew-cask.list brew.sh)
 DRY_RUN=false
 
 usage() {

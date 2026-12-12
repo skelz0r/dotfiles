@@ -15,8 +15,10 @@ PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.bin:$HOME/.local/bin:$HOME/.
 export PATH
 unset CDPATH
 
-VERSION="1.0.1"
-JOB_FORMAT=1
+VERSION="1.1.0"
+JOB_FORMAT=2
+SEND_JOB_FORMAT=1
+PROTOCOL=1
 
 RED='\033[0;31m'
 YELLOW='\033[1;33m'
@@ -25,9 +27,11 @@ NC='\033[0m'
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 STATE_DIR="${HERDR_DISPATCH_STATE_DIR:-$HOME/.local/state/herdr-dispatch}"
 JOBS_DIR="$STATE_DIR/jobs"
+HOOKS_DIR="$STATE_DIR/hooks"
 LOCKS_DIR="$STATE_DIR/locks"
 SENT_RETENTION_MINUTES=60
 FAILED_RETENTION_MINUTES=1440
+ANSWERED_RETENTION_MINUTES=10080
 CLEAR_TIMEOUT_SECONDS="${HERDR_DISPATCH_CLEAR_TIMEOUT_SECONDS:-20}"
 SETTLE_SECONDS="${HERDR_DISPATCH_SETTLE_SECONDS:-1}"
 PROMPT_START_TIMEOUT_MS=10000
@@ -40,6 +44,7 @@ DCLAUDE="${HERDR_DISPATCH_DCLAUDE:-$(dirname "$SELF")/dclaude}"
 AGENT_NAME_PATTERN='^[a-z][a-z0-9_-]{0,31}$'
 PANE_ID_PATTERN='^[A-Za-z0-9]+:[A-Za-z0-9]+$'
 WORKSPACE_ID_PATTERN='^[A-Za-z0-9_-]+$'
+JOB_ID_PATTERN='^[0-9]{14}-[0-9]+-[0-9a-f]{8}$'
 
 usage() {
   cat << EOF
@@ -63,7 +68,12 @@ Commands:
   enqueue TARGET [OPTIONS]   Queue the prompt read on stdin, print the job id
   run AGENT|PANE_ID          Process a queue (started detached by enqueue)
   status                     List jobs as TSV: job_id, workspace_id, agent,
-                             state (queued|sending|sent|failed), error
+                             state (queued|sending|sent|failed), error,
+                             answered ("answered" or empty), kind (send|start)
+  answer JOB_ID              Store the answer read on stdin (a one-line
+                             summary, a blank line, the answer in markdown),
+                             then run the answered hook
+  read-answer JOB_ID         Print the answer of a job (exit 2: none)
   start-main --workspace ID [--dry-run]
                              Start the -main of this workspace in its first tab
                              when none runs; prints kept, started or would
@@ -71,7 +81,8 @@ Commands:
                              is running)
   workspace-for PATH         Print the id of the workspace whose first tab's
                              first pane has PATH as cwd (~ is Home)
-  version                    Print the script version and its job format
+  version                    Print the script version, the highest job
+                             format it reads and its protocol
 
 Targets of enqueue (one of):
   --workspace ID             The -main of this workspace
@@ -92,6 +103,9 @@ Options of enqueue:
                              (default: read from herdr)
   --keep-context             Do not send /clear before the prompt (implied by
                              --new-tab)
+  --start                    Queue only the start of the -main, without prompt
+                             (stdin not read): a job of kind start, sent once
+                             the -main runs (with --workspace or --cwd)
   -h, --help                 Show this help message
 
 {{job_id}} in the prompt is replaced by the job id.
@@ -99,7 +113,16 @@ Options of enqueue:
 Exit codes: 0 ok, 1 herdr unreadable, 2 refused (usage, unknown or
 ambiguous target, empty prompt). Nothing is queued when refused.
 
-State: \$HERDR_DISPATCH_STATE_DIR (default ~/.local/state/herdr-dispatch).
+State: \$HERDR_DISPATCH_STATE_DIR (default ~/.local/state/herdr-dispatch),
+one folder per job in jobs/. Sent jobs are forgotten after an hour,
+failed ones after a day, answered ones a week after their answer.
+After answer, hooks/answered, when executable, runs with JOB_ID as
+argument and HERDR_DISPATCH_JOB_DIR set; its failure keeps the answer.
+
+Protocol: the "protocol" line of version changes when a command, its
+arguments, its output or a file of a job folder change incompatibly;
+VERSION says which of two copies is the newer. Contract for other
+callers (Heraldr): docs/herdr-dispatch.md in the dotfiles.
 dclaude: \$HERDR_DISPATCH_DCLAUDE, else next to this script, else in PATH
 (~/.bin included, where the dotfiles install it).
 EOF
@@ -320,19 +343,25 @@ launch_runner() {
 }
 
 create_job() {
-  local workspace_id="$1" agent="$2" label="$3" clear="$4" tab_cwd="${5:-}" job_id job_dir
+  local workspace_id="$1" agent="$2" label="$3" clear="$4" tab_cwd="${5:-}" kind="${6:-send}" format="$SEND_JOB_FORMAT" job_id job_dir
   valid_queue_target "$agent" || refuse "invalid agent name: $agent"
   [[ -n "$label" ]] || refuse "invalid label"
 
   job_id="$(date -u +%Y%m%d%H%M%S)-$(next_sequence)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
   job_dir="$JOBS_DIR/$job_id"
   mkdir -p "$job_dir.tmp"
-  sed "s/{{job_id}}/$job_id/g" > "$job_dir.tmp/prompt"
-  if [[ ! -s "$job_dir.tmp/prompt" ]]; then
-    rm -rf "$job_dir.tmp"
-    refuse "empty prompt"
+  if [[ "$kind" == "start" ]]; then
+    : > "$job_dir.tmp/prompt"
+    format="$JOB_FORMAT"
+  else
+    sed "s/{{job_id}}/$job_id/g" > "$job_dir.tmp/prompt"
+    if [[ ! -s "$job_dir.tmp/prompt" ]]; then
+      rm -rf "$job_dir.tmp"
+      refuse "empty prompt"
+    fi
   fi
-  printf '%s' "$JOB_FORMAT" > "$job_dir.tmp/format"
+  printf '%s' "$format" > "$job_dir.tmp/format"
+  printf '%s' "$kind" > "$job_dir.tmp/kind"
   printf '%s' "$workspace_id" > "$job_dir.tmp/workspace_id"
   printf '%s' "$agent" > "$job_dir.tmp/agent"
   printf '%s' "$label" > "$job_dir.tmp/label"
@@ -368,7 +397,7 @@ enqueue_new_tab() {
 }
 
 enqueue() {
-  local workspace_id="" cwd="" home_cwd="" home_target="" new_tab="" targets pane="" label="" clear=clear has_label=false agent status
+  local workspace_id="" cwd="" home_cwd="" home_target="" new_tab="" targets pane="" label="" clear=clear has_label=false kind=send agent status
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --new-tab) [[ $# -ge 2 ]] || fail_usage "--new-tab needs a name"; new_tab="$2"; shift 2 ;;
@@ -378,10 +407,15 @@ enqueue() {
       --pane) [[ $# -ge 2 ]] || fail_usage "--pane needs a pane id"; pane="$2"; shift 2 ;;
       --label) [[ $# -ge 2 ]] || fail_usage "--label needs a label"; label="$2"; has_label=true; shift 2 ;;
       --keep-context) clear=keep; shift ;;
+      --start) kind=start; shift ;;
       -h|--help) usage; exit 0 ;;
       *) fail_usage "unknown enqueue argument: $1" ;;
     esac
   done
+  if [[ "$kind" == "start" ]]; then
+    [[ -z "$new_tab$home_cwd$pane" && "$clear" == "clear" ]] || fail_usage "--start starts a -main: only --workspace or --cwd, and --label"
+    clear=keep
+  fi
   if [[ -n "$new_tab" ]]; then
     [[ -z "$workspace_id$home_cwd$pane" ]] && ! $has_label || fail_usage "--new-tab takes only --cwd"
     enqueue_new_tab "$new_tab" "$cwd"
@@ -421,7 +455,7 @@ enqueue() {
   status=0
   agent="$(main_agent_for "$workspace_id" "$label")" || status=$?
   [[ "$status" -eq 0 ]] || exit "$status"
-  create_job "$workspace_id" "$agent" "$label" "$clear"
+  create_job "$workspace_id" "$agent" "$label" "$clear" "" "$kind"
 }
 
 set_state() {
@@ -613,12 +647,13 @@ wipe_input() {
 }
 
 process_job() {
-  local job_dir="$1" format agent workspace_id label clear tab_cwd agent_workspace mains waited pane_id session_before cleared prompted status
+  local job_dir="$1" format kind agent workspace_id label clear tab_cwd agent_workspace mains waited pane_id session_before cleared prompted status
   format="$(cat "$job_dir/format" 2> /dev/null || true)"
-  if [[ "$format" != "$JOB_FORMAT" ]]; then
-    fail_job "$job_dir" "job format ${format:-missing} unknown to herdr-dispatch $VERSION ($SELF), which reads format $JOB_FORMAT: update it"
+  if ! [[ "$format" =~ ^[0-9]+$ ]] || [[ "$format" -lt 1 || "$format" -gt "$JOB_FORMAT" ]]; then
+    fail_job "$job_dir" "job format ${format:-missing} unknown to herdr-dispatch $VERSION ($SELF), which reads formats up to $JOB_FORMAT: update it"
     return 1
   fi
+  kind="$(cat "$job_dir/kind" 2> /dev/null || echo send)"
   agent="$(cat "$job_dir/agent")"
   workspace_id="$(cat "$job_dir/workspace_id")"
   label="$(cat "$job_dir/label")"
@@ -647,6 +682,12 @@ process_job() {
   elif [[ "$agent_workspace" != "$workspace_id" ]]; then
     fail_job "$job_dir" "agent $agent belongs to workspace $agent_workspace"
     return 1
+  fi
+
+  if [[ "$kind" == "start" ]]; then
+    date -u +%Y-%m-%dT%H:%M:%SZ > "$job_dir/sent_at"
+    set_state "$job_dir" sent
+    return 0
   fi
 
   waited="$(herdr agent wait "$agent" --until idle --until "done" 2>&1)" || { fail_job "$job_dir" "agent wait: $waited"; return 1; }
@@ -683,7 +724,15 @@ process_job() {
 remove_jobs_in_state() {
   local state="$1" minutes="$2" state_file
   find "$JOBS_DIR" -mindepth 2 -maxdepth 2 -name state -mmin +"$minutes" -exec grep -lx "$state" {} + 2> /dev/null | while read -r state_file; do
+    [[ "$state" != "sent" || ! -f "$(dirname "$state_file")/answer" ]] || continue
     rm -rf "$(dirname "$state_file")"
+  done || true
+}
+
+remove_answered_jobs() {
+  local answer_file
+  find "$JOBS_DIR" -mindepth 2 -maxdepth 2 -name answer -mmin +"$ANSWERED_RETENTION_MINUTES" 2> /dev/null | while read -r answer_file; do
+    rm -rf "$(dirname "$answer_file")"
   done || true
 }
 
@@ -691,6 +740,7 @@ prune_jobs() {
   [[ -d "$JOBS_DIR" ]] || return 0
   remove_jobs_in_state sent "$SENT_RETENTION_MINUTES"
   remove_jobs_in_state failed "$FAILED_RETENTION_MINUTES"
+  remove_answered_jobs
 }
 
 run_queue() {
@@ -708,7 +758,7 @@ run_queue() {
 }
 
 print_status() {
-  local job_dir error
+  local job_dir error answered
   prune_jobs
   [[ -d "$JOBS_DIR" ]] || return 0
   for job_dir in "$JOBS_DIR"/*; do
@@ -716,13 +766,47 @@ print_status() {
     case "$job_dir" in *.tmp) continue ;; esac
     error=""
     [[ ! -f "$job_dir/error" ]] || error="$(tr '\t\n' '  ' < "$job_dir/error")"
-    printf '%s\t%s\t%s\t%s\t%s\n' \
+    answered=""
+    [[ ! -f "$job_dir/answer" ]] || answered="answered"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
       "$(basename "$job_dir")" \
       "$(cat "$job_dir/workspace_id" 2> /dev/null || true)" \
       "$(cat "$job_dir/agent" 2> /dev/null || true)" \
       "$(cat "$job_dir/state" 2> /dev/null || true)" \
-      "$error"
+      "$error" \
+      "$answered" \
+      "$(cat "$job_dir/kind" 2> /dev/null || echo send)"
   done
+}
+
+job_dir_of() {
+  [[ "$1" =~ $JOB_ID_PATTERN ]] || refuse "invalid job id: $1"
+  [[ -d "$JOBS_DIR/$1" ]] || refuse "unknown job: $1"
+  printf '%s' "$JOBS_DIR/$1"
+}
+
+store_answer() {
+  local job_id="$1" job_dir hook="$HOOKS_DIR/answered" hooked
+  job_dir="$(job_dir_of "$job_id")" || exit $?
+  cat > "$job_dir/answer.tmp"
+  if [[ -z "$(head -n 1 "$job_dir/answer.tmp" | tr -d '[:space:]')" ]]; then
+    rm -f "$job_dir/answer.tmp"
+    refuse "empty answer or no summary on the first line"
+  fi
+  mv "$job_dir/answer.tmp" "$job_dir/answer"
+  [[ -x "$hook" ]] || return 0
+  hooked="$(HERDR_DISPATCH_JOB_DIR="$job_dir" "$hook" "$job_id" < /dev/null 2>&1)" || {
+    paint "$YELLOW" "answer kept, answered hook failed: $hooked"
+    return 0
+  }
+  [[ -z "$hooked" ]] || printf '%s\n' "$hooked" >&2
+}
+
+print_answer() {
+  local job_dir
+  job_dir="$(job_dir_of "$1")" || exit $?
+  [[ -f "$job_dir/answer" ]] || refuse "no answer for $1"
+  cat "$job_dir/answer"
 }
 
 start_main() {
@@ -763,7 +847,7 @@ start_main() {
 }
 
 print_version() {
-  printf 'herdr-dispatch %s\njob-format %s\n' "$VERSION" "$JOB_FORMAT"
+  printf 'herdr-dispatch %s\njob-format %s\nprotocol %s\n' "$VERSION" "$JOB_FORMAT" "$PROTOCOL"
 }
 
 main() {
@@ -774,6 +858,8 @@ main() {
     enqueue) enqueue "$@" ;;
     run) [[ $# -eq 1 ]] || fail_usage "run takes an agent or a pane id"; run_queue "$1" ;;
     status) [[ $# -eq 0 ]] || fail_usage "status takes no argument"; print_status ;;
+    answer) [[ $# -eq 1 ]] || fail_usage "answer takes a job id"; store_answer "$1" ;;
+    read-answer) [[ $# -eq 1 ]] || fail_usage "read-answer takes a job id"; print_answer "$1" ;;
     start-main) start_main "$@" ;;
     workspace-for) [[ $# -eq 1 ]] || fail_usage "workspace-for takes a path"; workspace_for "$1" || exit $? ;;
     version|--version) print_version ;;
