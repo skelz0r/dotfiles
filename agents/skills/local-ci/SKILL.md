@@ -38,6 +38,25 @@ it and reuse the idea, not the file.
   gates a deploy (the merge commit's run of `bin/local-merge-pr`)
   sets `CI_SLOT_PRIORITY=merge` around its `bin/local-ci` call.
 
+## Test reports
+
+`ci-slot` only kept exit codes, so a red step could not say how many
+tests failed nor which, and unstable tests stayed invisible: 122 of
+134 navette end-to-end failures passed again on the same commit,
+found only by reading navette's own TSV by hand. So every step that
+runs tests also writes a JUnit XML report into `CI_SLOT_REPORT_DIR`
+when it is set, with the tool's standard reporter, next to its usual
+output; `ci-slot` records the counts and the failed tests, and
+`workflow-metrics flaky` lists the unstable ones per project.
+
+- Write only when the variable is set: on GitHub or without
+  `ci-slot` the step behaves exactly as before.
+- Never parse the tool's output, never a home-made format: only the
+  JUnit XML counts.
+- The contract and the command per tool: `ci-slot --help` and
+  `ci-slot help report`. Pass `--inputs-hash` when the step can hash
+  what it reads, so runs of a dirty worktree compare too.
+
 ## Timeouts
 
 Every step is bounded. A step without one is how an iOS unit run held
