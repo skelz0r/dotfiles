@@ -734,7 +734,8 @@ start_reading_context() {
   CONTEXT_FILE="$REPORTS_DIR/context.$RUN_ID"
   rm -f "$CONTEXT_FILE"
   ( (
-    trap - EXIT INT TERM
+    trap - EXIT
+    trap '' INT TERM HUP
     context_line > "$CONTEXT_FILE.tmp" && mv "$CONTEXT_FILE.tmp" "$CONTEXT_FILE"
   ) < /dev/null > /dev/null 2>&1 & )
 }

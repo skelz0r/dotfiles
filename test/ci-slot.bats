@@ -585,6 +585,9 @@ wait_for_gone() {
 
 @test "a step released by TERM while it holds the room still records its reports" {
   junit > "$WORK/report.xml"
+  local real_git
+  real_git="$(command -v git)"
+  stub git "[ \"\$1\" != --no-optional-locks ] || sleep 1; exec $real_git \"\$@\""
   set -m
   "$SLOT" run -n holder -- bash -c "cp $WORK/report.xml \"\$CI_SLOT_REPORT_DIR/ios unit (AVD).xml\"; touch $WORK/holder.started; while true; do sleep 0.05; done" 2> /dev/null &
   local holder=$!
