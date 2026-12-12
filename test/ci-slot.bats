@@ -582,3 +582,16 @@ wait_for_gone() {
     [[ "$output" == *"$tool"* ]]
   done
 }
+
+@test "a step released by TERM while it holds the room still records its reports" {
+  junit > "$WORK/report.xml"
+  set -m
+  "$SLOT" run -n holder -- bash -c "cp $WORK/report.xml \"\$CI_SLOT_REPORT_DIR/ios unit (AVD).xml\"; touch $WORK/holder.started; while true; do sleep 0.05; done" 2> /dev/null &
+  local holder=$!
+  set +m
+  wait_for "$WORK/holder.started"
+  kill -TERM -- "-$holder"
+  history_shows '"tests":3'
+  history | grep -q '"status":143'
+  [ "$(history | wc -l)" -eq 1 ]
+}

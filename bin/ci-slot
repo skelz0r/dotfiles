@@ -97,7 +97,9 @@ reads them in the background (ci-slot-report, Ruby) and adds to its
 history line the number of tests, failures and skipped ones and the
 names of the failed tests, then deletes the directory. A missing or
 unreadable report is ignored: it never changes the exit status nor
-delays the room. Without CI_SLOT_REPORT_DIR (GitHub Actions, a run
+delays the room. A run stopped by INT or TERM (a step that holds the
+room while its work runs elsewhere, released by a kill) still records
+its line and reports, with status 130 or 143. Without CI_SLOT_REPORT_DIR (GitHub Actions, a run
 without ci-slot) a step writes no report and behaves as before. Use
 the standard JUnit reporter of each tool, never a home-made format:
 ci-slot help report lists them. ci-slot never parses test output: only
@@ -479,6 +481,7 @@ write_entry() {
 
 TICKET=""
 REPORT_DIR=""
+HISTORY_PENDING=false
 HOLDING=false
 WATCHDOG=""
 TIMED_OUT_MARKER=""
@@ -571,7 +574,9 @@ run_supervised() {
 }
 
 finish() {
+  local status=$?
   stop_watchdog
+  [[ "$HISTORY_PENDING" != true ]] || record_interrupted_run "$status"
   drop_report_dir
   [[ -z "$TIMED_OUT_MARKER" ]] || rm -f "$TIMED_OUT_MARKER"
   leave
@@ -786,7 +791,8 @@ has_reports() {
 merge_reports_in_background() {
   local line="$1" file="$2" dir="$3" ruby="$4"
   (
-    trap - EXIT INT TERM
+    trap - EXIT
+    trap '' INT TERM HUP
     merged="$(cd / && env -i HOME="$HOME" PATH=/usr/bin:/bin LANG=en_US.UTF-8 \
       "$ruby" "$SCRIPT_DIR/ci-slot-report" --merge "$dir" <<< "$line" 2> /dev/null)" || merged=""
     [[ "$merged" == "{"*"}" ]] || merged="$line"
@@ -815,6 +821,15 @@ open_report_dir() {
   REPORT_DIR="$REPORTS_DIR/run.$RUN_ID"
   [[ ! -e "$REPORT_DIR" ]] || rm -rf "$REPORT_DIR"
   mkdir -p "$REPORT_DIR"
+}
+
+record_interrupted_run() {
+  HISTORY_PENDING=false
+  local wall_millis=$(($(now_millis) - RUN_STARTED_MILLIS))
+  read_children_cpu_millis
+  leave
+  finish_reading_context
+  record_history "$1" "$wall_millis" "$((CHILDREN_CPU_MILLIS - RUN_CPU_BEFORE))"
 }
 
 sweep_old_report_dirs() {
@@ -943,15 +958,16 @@ run_command() {
   open_report_dir
   start_reading_context
 
-  local status=0 started_millis ended_millis cpu_before wall_millis cpu_millis
+  local status=0 wall_millis cpu_millis
   read_children_cpu_millis
-  cpu_before="$CHILDREN_CPU_MILLIS"
-  started_millis="$(now_millis)"
+  RUN_CPU_BEFORE="$CHILDREN_CPU_MILLIS"
+  RUN_STARTED_MILLIS="$(now_millis)"
+  HISTORY_PENDING=true
   CI_SLOT_HELD=1 CI_SLOT_WEIGHT="$DECLARED_WEIGHT" CI_SLOT_REPORT_DIR="$REPORT_DIR" run_supervised "$@" || status=$?
-  ended_millis="$(now_millis)"
+  HISTORY_PENDING=false
+  wall_millis=$(($(now_millis) - RUN_STARTED_MILLIS))
   read_children_cpu_millis
-  wall_millis=$((ended_millis - started_millis))
-  cpu_millis=$((CHILDREN_CPU_MILLIS - cpu_before))
+  cpu_millis=$((CHILDREN_CPU_MILLIS - RUN_CPU_BEFORE))
   leave
   finish_reading_context
   record_history "$status" "$wall_millis" "$cpu_millis"
