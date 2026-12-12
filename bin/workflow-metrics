@@ -663,6 +663,89 @@ module WorkflowMetrics
     end
   end
 
+  def same_state(row)
+    return nil unless row['commit']
+    return "inputs:#{row['inputs_hash']}" if row['inputs_hash']
+
+    'clean' if row['dirty'] == false
+  end
+
+  def comparable_runs(since, project)
+    floor = since && (Time.now.to_f - since)
+    ci_slot_rows.select do |row|
+      row['tests'] && row['status'] != 124 && same_state(row) &&
+        (!floor || row['ended_at'].to_f >= floor) && (!project || row['project'] == project)
+    end
+  end
+
+  def flaky_tests(since:, project:)
+    groups = comparable_runs(since, project).group_by { |row| row.values_at('project', 'step', 'commit') + [same_state(row)] }
+    found = Hash.new { |hash, key| hash[key] = { 'failed_runs' => 0, 'passed_runs' => 0, 'commits' => Set.new, 'last_at' => 0 } }
+    flaky_runs = {}
+    groups.each do |(name, step, commit, _state), runs|
+      runs.each do |run|
+        Array(run['failed_tests']).each do |test|
+          passes = runs.count do |other|
+            other['tests_digest'] == run['tests_digest'] && !other['failed_truncated'] &&
+              !Array(other['failed_tests']).include?(test)
+          end
+          next if passes.zero?
+
+          entry = found[[name, step, test]]
+          entry['failed_runs'] += 1
+          entry['passed_runs'] = [entry['passed_runs'], passes].max
+          entry['commits'] << commit
+          entry['last_at'] = [entry['last_at'], run['ended_at'].to_f].max
+          (flaky_runs[run.object_id] ||= [run, Set.new])[1] << test
+        end
+      end
+    end
+    [found, flaky_runs.values]
+  end
+
+  def flaky_report(since:, project:)
+    found, flaky_runs = flaky_tests(since: since, project: project)
+    runs = comparable_runs(since, project)
+    projects = (runs.map { |row| row['project'] } + found.keys.map(&:first)).uniq.sort
+    projects.map do |name|
+      tests = found.select { |key, _| key.first == name }.map do |(_, step, test), entry|
+        entry.merge('step' => step, 'test' => test, 'commits' => entry['commits'].size)
+      end
+      only_flaky = flaky_runs.select do |run, tests_seen|
+        run['project'] == name && tests_seen.size == Array(run['failed_tests']).size && !run['failed_truncated']
+      end
+      {
+        'project' => name,
+        'runs_with_report' => runs.count { |row| row['project'] == name },
+        'failed_runs' => runs.count { |row| row['project'] == name && row['failures'].to_i.positive? },
+        'failed_only_by_flaky' => only_flaky.size,
+        'core_hours_failed_only_by_flaky' => (only_flaky.sum { |run, _| run['cpu_ms'].to_f } / 3_600_000.0).round(2),
+        'tests' => tests.sort_by { |test| [-test['failed_runs'], test['test']] }
+      }
+    end
+  end
+
+  def flaky_lines(report, since)
+    return ['aucun run ci-slot avec rapport JUnit sur un état comparable'] if report.empty?
+
+    report.flat_map do |project|
+      lines = ["#{project['project']} : #{project['runs_with_report']} runs avec rapport sur #{duration(since)}, " \
+               "#{project['failed_runs']} en échec dont #{project['failed_only_by_flaky']} " \
+               "seulement par des tests instables (#{project['core_hours_failed_only_by_flaky']} cœurs·h)"]
+      if project['tests'].empty?
+        lines << '  aucun test instable'
+      else
+        rows = [%w[test étape échecs réussites commits dernier]]
+        project['tests'].first(30).each do |test|
+          rows << [test['test'], test['step'], test['failed_runs'], test['passed_runs'], test['commits'],
+                   Time.at(test['last_at']).strftime('%d/%m %H:%M')]
+        end
+        lines.concat(table(rows).map { |line| "  #{line}" })
+      end
+      lines << ''
+    end
+  end
+
   def topics(progress: false)
     sessions = load_sessions(progress: progress)
     launches = sessions.flat_map { |session| session['launches'] || [] }
@@ -1485,6 +1568,12 @@ USAGE = <<~TEXT
     reject KEY --reason TEXT
                             Keep a finding or a correction key out of --new for
                             90 days (an improvement proposal turned down)
+    flaky                   Unstable tests per project, from the JUnit reports
+                            ci-slot records: a test that failed in one run and
+                            passed in another of the same step, commit and
+                            state (clean worktree, or the same --inputs-hash)
+                            running the same set of tests; then the failed runs
+                            explained only by such tests and the CPU they cost
     doctor                  Check the token totals still reconcile with Claude
                             Code's own, which catches a transcript format change;
                             fails when over 5% of the sessions miss tokens
@@ -1598,6 +1687,9 @@ when 'backfill'
   summaries = WorkflowMetrics.topics(progress: true).map(&:summary)
   WorkflowMetrics.snapshot(summaries)
   puts "#{summaries.size} sujets figés dans #{WorkflowMetrics::HISTORY_FILE}"
+when 'flaky'
+  report = WorkflowMetrics.flaky_report(since: options[:since], project: options[:project])
+  emit.call(report, WorkflowMetrics.flaky_lines(report, options[:since]))
 when 'doctor'
   lines, healthy = WorkflowMetrics.doctor(progress: true)
   puts lines

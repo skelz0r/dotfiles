@@ -148,3 +148,34 @@ two_sessions_corrected_after_pr_proof() {
   [ "$status" -ne 0 ]
   assert_contains "$stderr" "ags seen failed: state unreadable"
 }
+
+ci_run() {
+  local file="$1" step="$2" commit="$3" state="$4" digest="$5" failed="$6"
+  local failures=0
+  [[ "$failed" == "[]" ]] || failures=1
+  printf '{"name":"navette w %s","project":"navette","worktree":"w","step":"%s","commit":"%s",%s,"status":%s,"queued_at":%s,"started_at":%s,"ended_at":%s,"cpu_ms":3600000,"tests":10,"failures":%s,"failed_tests":%s,"failed_truncated":false,"tests_digest":"%s"}\n' \
+    "$step" "$step" "$commit" "$state" "$failures" "$NOW_EPOCH" "$NOW_EPOCH" "$NOW_EPOCH" "$failures" "$failed" "$digest" \
+    >> "$WORKFLOW_METRICS_CI_SLOT_DIR/$file"
+}
+
+@test "flaky lists a test that failed then passed on the same commit and clean worktree, across monthly files" {
+  export WORKFLOW_METRICS_CI_SLOT_DIR="$BATS_TEST_TMPDIR/ci-slot"
+  mkdir -p "$WORKFLOW_METRICS_CI_SLOT_DIR"
+  NOW_EPOCH=$(date +%s)
+  echo '{"name":"old","cwd":"/work/app","weight":1,"priority":"normal","queued_at":1,"started_at":1,"ended_at":1,"status":0}' \
+    > "$WORKFLOW_METRICS_CI_SLOT_DIR/history.jsonl"
+  ci_run history-2026-11.jsonl "End to end" c1 '"dirty":false' d1 '["Inbox shows the item"]'
+  ci_run history-2026-12.jsonl "End to end" c1 '"dirty":false' d1 '[]'
+  ci_run history-2026-12.jsonl "End to end" c2 '"dirty":true' d1 '["Login after a fix"]'
+  ci_run history-2026-12.jsonl "End to end" c2 '"dirty":true' d1 '[]'
+  ci_run history-2026-12.jsonl "End to end" c3 '"dirty":false' d1 '["Subset passes"]'
+  ci_run history-2026-12.jsonl "End to end" c3 '"dirty":false' d2 '[]'
+  ci_run history-2026-12.jsonl "Server tests" c4 '"dirty":true,"inputs_hash":"h1"' d3 '["Same inputs"]'
+  ci_run history-2026-12.jsonl "Server tests" c4 '"dirty":true,"inputs_hash":"h1"' d3 '[]'
+
+  run "$REPO_ROOT/bin/workflow-metrics" flaky --json
+  [ "$status" -eq 0 ]
+  tests="$(echo "$output" | ruby -rjson -e 'puts JSON.parse($stdin.read).flat_map { |p| p["tests"].map { |t| t["test"] } }.sort')"
+  [ "$tests" = "$(printf 'Inbox shows the item\nSame inputs')" ]
+  echo "$output" | ruby -rjson -e 'p = JSON.parse($stdin.read).first; exit(p["failed_only_by_flaky"] == 2 && p["core_hours_failed_only_by_flaky"] == 2.0 ? 0 : 1)'
+}
