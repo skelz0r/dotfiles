@@ -48,8 +48,9 @@ Usage: $(basename "$0") COMMAND [ARGS]
 Queue prompts to herdr agents. Each agent has its own queue: a prompt
 goes out only once the agent is idle or done, after a Ctrl+C that
 wipes any draft left in its input and a /clear, one at a time, in
-arrival order. A missing -main is started in tab 1 of its
-workspace.
+arrival order. A missing -main is started in the first tab of
+its workspace, the leftmost one: herdr never gives a tab number 1
+again once closed.
 
 Every Claude is started with dclaude, which picks the Claude account
 of its folder. A running -main or tab Claude whose account is not the
@@ -64,11 +65,11 @@ Commands:
   status                     List jobs as TSV: job_id, workspace_id, agent,
                              state (queued|sending|sent|failed), error
   start-main --workspace ID [--dry-run]
-                             Start the -main of this workspace in its tab 1
+                             Start the -main of this workspace in its first tab
                              when none runs; prints kept, started or would
-                             start NAME (exit 3: no tab 1, or a send to it
+                             start NAME (exit 3: no tab, or a send to it
                              is running)
-  workspace-for PATH         Print the id of the workspace whose tab 1
+  workspace-for PATH         Print the id of the workspace whose first tab's
                              first pane has PATH as cwd (~ is Home)
   version                    Print the script version and its job format
 
@@ -193,17 +194,9 @@ workspace_label() {
 }
 
 first_tab_id() {
-  local tabs index number
+  local tabs
   tabs="$(herdr tab list --workspace "$1")" || return 1
-  index=0
-  while number="$(printf '%s' "$tabs" | json_value "result.tabs.$index.number")"; do
-    if [[ "$number" == "1" ]]; then
-      printf '%s' "$tabs" | json_value "result.tabs.$index.tab_id"
-      return
-    fi
-    index=$((index + 1))
-  done
-  return 3
+  printf '%s' "$tabs" | json_value "result.tabs.0.tab_id" || return 3
 }
 
 first_pane_of_tab() {
@@ -247,7 +240,7 @@ workspace_for() {
     [[ "$target" != "$(canonical_dir "$HOME")" ]] || continue
     tab_id="$(first_tab_id "$workspace_id")" || {
       [[ $? -eq 3 ]] && continue
-      paint "$RED" "unreadable tab 1 of herdr workspace $workspace_id"
+      paint "$RED" "unreadable first tab of herdr workspace $workspace_id"
       return 1
     }
     cwd="$(first_pane_of_tab "$workspace_id" "$tab_id" cwd)" || { paint "$RED" "unreadable panes of herdr workspace $workspace_id"; return 1; }
@@ -259,9 +252,9 @@ workspace_for() {
     return
   fi
   case "${#matches[@]}" in
-    0) paint "$RED" "no herdr workspace has its tab 1 in $target"; return 2 ;;
+    0) paint "$RED" "no herdr workspace has its first tab in $target"; return 2 ;;
     1) printf '%s\n' "${matches[0]}" ;;
-    *) paint "$RED" "several herdr workspaces have their tab 1 in $target: ${matches[*]}"; return 2 ;;
+    *) paint "$RED" "several herdr workspaces have their first tab in $target: ${matches[*]}"; return 2 ;;
   esac
 }
 
@@ -537,7 +530,7 @@ start_agent() {
   local job_dir="$1" workspace_id="$2" agent="$3" label="$4"
   local tab_id anchor_pane cwd split pane_id remote_control_name status
 
-  tab_id="$(first_tab_id "$workspace_id")" || { fail_job "$job_dir" "tab 1 not found in $workspace_id"; return 1; }
+  tab_id="$(first_tab_id "$workspace_id")" || { fail_job "$job_dir" "first tab not found in $workspace_id"; return 1; }
   anchor_pane="$(first_pane_of_tab "$workspace_id" "$tab_id" pane_id)" || { fail_job "$job_dir" "no pane in $tab_id"; return 1; }
   cwd="$(first_pane_of_tab "$workspace_id" "$tab_id" cwd)" || cwd="$HOME"
   split="$(herdr pane split "$anchor_pane" --direction down --cwd "$cwd" --no-focus 2>&1)" || { fail_job "$job_dir" "pane split: $split"; return 1; }
@@ -743,7 +736,7 @@ start_main() {
   status=0
   label="$(workspace_label "$workspace_id")" || status=$?
   [[ "$status" -eq 0 ]] || exit "$status"
-  first_tab_id "$workspace_id" > /dev/null || { echo "no tab 1"; exit 3; }
+  first_tab_id "$workspace_id" > /dev/null || { echo "no tab"; exit 3; }
   status=0
   agent="$(main_agent_for "$workspace_id" "$label")" || status=$?
   [[ "$status" -eq 0 ]] || exit "$status"

@@ -123,7 +123,7 @@ idle|/clear
 idle|Second"
 }
 
-@test "a missing -main is created in tab 1 of the workspace, in the cwd of its first pane" {
+@test "a missing -main is created in the first tab of the workspace, in the cwd of its first pane" {
   enqueue_main w1 '~' "Cold request"
   wait_until 15 '[[ "$(job_states)" == "sent " ]]'
   assert_equal "$(cat "$FAKE_HERDR_WORLD/splits")" "pane split w1:p1 --direction down --cwd /work/project --no-focus"
@@ -435,7 +435,7 @@ idle|Behind a starting runner"
   assert_equal "$(job_states)" ""
 }
 
-@test "--cwd on the path of a workspace's tab 1 targets its -main" {
+@test "--cwd on the path of a workspace's first tab targets its -main" {
   mkdir -p "$BATS_TEST_TMPDIR/projects/acme" "$BATS_TEST_TMPDIR/projects/other"
   add_workspace w1 1 '🏠 Home' "$HOME"
   add_workspace wA 2 'Acme' "$BATS_TEST_TMPDIR/projects/acme"
@@ -467,7 +467,7 @@ idle|For Home"
   add_workspace w2 2 'Acme' "/elsewhere"
   run bash -c "echo x | '$DISPATCH' enqueue --cwd '$BATS_TEST_TMPDIR/projects/orphan'"
   assert_equal "$status" 2
-  assert_contains "$output" "no herdr workspace has its tab 1 in"
+  assert_contains "$output" "no herdr workspace has its first tab in"
   run bash -c "echo x | '$DISPATCH' enqueue --cwd /elsewhere"
   assert_equal "$status|$output" "2|no such directory: /elsewhere"
   assert_equal "$(job_states)" ""
@@ -475,22 +475,22 @@ idle|For Home"
   assert_missing "$FAKE_HERDR_WORLD/splits" "$FAKE_HERDR_WORLD/runs"
 }
 
-@test "--cwd shared by the tab 1 of two workspaces is refused rather than picked" {
+@test "--cwd shared by the first tab of two workspaces is refused rather than picked" {
   mkdir -p "$BATS_TEST_TMPDIR/projects/acme"
   add_workspace w2 2 'Acme' "$BATS_TEST_TMPDIR/projects/acme"
   add_workspace w3 3 'Acme bis' "$BATS_TEST_TMPDIR/projects/acme"
   run bash -c "echo x | '$DISPATCH' enqueue --cwd '$BATS_TEST_TMPDIR/projects/acme'"
   assert_equal "$status" 2
-  assert_contains "$output" "several herdr workspaces have their tab 1 in"
+  assert_contains "$output" "several herdr workspaces have their first tab in"
   assert_equal "$(job_states)" ""
 }
 
-@test "--cwd skips a workspace whose tab 1 was closed instead of failing every dispatch" {
+@test "--cwd finds a workspace whose tab 1 was closed and recreated, by its first tab" {
   mkdir -p "$BATS_TEST_TMPDIR/projects/acme"
-  add_workspace wA 2 'Acme' "$BATS_TEST_TMPDIR/projects/acme"
-  add_workspace wW 3 'Outis' "/elsewhere"
-  touch "$FAKE_HERDR_WORLD/without_tab_1_wW"
-  assert_equal "$("$DISPATCH" workspace-for "$BATS_TEST_TMPDIR/projects/acme")" "wA"
+  add_workspace wA 2 'Acme' "/elsewhere"
+  add_workspace wW 3 'Outis' "$BATS_TEST_TMPDIR/projects/acme"
+  touch "$FAKE_HERDR_WORLD/first_tab_renumbered_wW"
+  assert_equal "$("$DISPATCH" workspace-for "$BATS_TEST_TMPDIR/projects/acme")" "wW"
 }
 
 @test "--cwd is refused when a workspace cannot be read, rather than resolved among the others" {
@@ -500,7 +500,7 @@ idle|For Home"
   touch "$FAKE_HERDR_WORLD/unreadable_w2"
   run bash -c "echo x | '$DISPATCH' enqueue --cwd '$BATS_TEST_TMPDIR/projects/acme'"
   assert_equal "$status" 1
-  assert_contains "$output" "unreadable tab 1 of herdr workspace w2"
+  assert_contains "$output" "unreadable first tab of herdr workspace w2"
   assert_equal "$(job_states)" ""
 }
 
@@ -765,4 +765,12 @@ idle|Right account|"
   assert_equal "$status|$output|$(starts | cut -d' ' -f1)" "0|started heraldr-main|wH:p2"
   run "$DISPATCH" start-main --workspace wH
   assert_equal "$status|$output|$(starts | wc -l | tr -d ' ')" "0|kept heraldr-main|1"
+}
+
+@test "start-main starts the -main in the first tab of a workspace whose tab 1 was recreated" {
+  add_workspace wS 6 'Navette' /work/navette
+  touch "$FAKE_HERDR_WORLD/first_tab_renumbered_wS"
+  run "$DISPATCH" start-main --workspace wS
+  assert_equal "$status|$output" "0|started navette-main"
+  assert_equal "$(cat "$FAKE_HERDR_WORLD/splits")" "pane split wS:p1 --direction down --cwd /work/navette --no-focus"
 }

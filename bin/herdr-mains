@@ -21,10 +21,10 @@ usage() {
   cat << EOF
 Usage: $(basename "$0") [--dry-run] [WORKSPACE_ID...]
 
-Start a -main Claude in tab 1 of every herdr workspace that has none,
+Start a -main Claude in the first tab of every herdr workspace that has none,
 the way herdr-dispatch starts one before a send (dclaude on the account
 of the folder, named after the workspace label). A workspace whose
--main runs is left alone; so is one without a tab 1.
+-main runs is left alone; so is one without any tab.
 
 Options:
   --dry-run   List what would be started, start nothing

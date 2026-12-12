@@ -45,9 +45,10 @@ inside the other inherits its variable, so herdr is checked first):
    PRIMARY_ROOT="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")"
    ```
 
-   herdr: find the workspace of that repository, the one whose tab 1
-   first pane sits in `$PRIMARY_ROOT` (always the primary checkout,
-   never a worktree path, which no workspace has as tab 1):
+   herdr: find the workspace of that repository, the one whose first
+   tab's first pane sits in `$PRIMARY_ROOT` (always the primary
+   checkout, never a worktree path, which no workspace has as first
+   tab):
 
    ```bash
    WS="$(herdr-dispatch workspace-for "$PRIMARY_ROOT")" || WS="$HERDR_WORKSPACE_ID"
