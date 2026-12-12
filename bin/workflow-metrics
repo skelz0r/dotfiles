@@ -1053,7 +1053,7 @@ module WorkflowMetrics
     File.open(REJECTED_FILE, 'a') { |file| file.puts(JSON.generate('key' => key, 'reason' => reason, 'at' => Time.now.to_f)) }
   end
 
-  def unseen(found, limit)
+  def unseen(found, limit, ttl: '28d')
     rejected = rejected_keys
     candidates = found.reject { |item| rejected.include?(item['key']) }
     return candidates.first(limit) unless ENV['AGS_STAGED_STATE_DIR'] && system('command -v ags >/dev/null 2>&1')
@@ -1062,7 +1062,7 @@ module WorkflowMetrics
     candidates.each do |item|
       break if fresh.size >= limit
 
-      out, _err, status = Open3.capture3('ags', 'seen', '--ttl', '28d', stdin_data: "#{item['key']}\n")
+      out, _err, status = Open3.capture3('ags', 'seen', '--ttl', ttl, stdin_data: "#{item['key']}\n")
       fresh << item if status.success? && out.split("\n").map(&:strip).include?(item['key'])
     end
     fresh
@@ -1231,6 +1231,200 @@ module WorkflowMetrics
     all.select { |topic| [topic.name, topic.root, topic.key].include?(wanted) || topic.root == expanded }
        .max_by(&:started_at)
   end
+
+  CORRECTION_MARKERS = {
+    'non' => /\A\W*(?:non|nope|no)\b/i,
+    'deja-dit' => /je (?:te )?l'?ai déjà dit|je t'(?:ai|avais) (?:dit|demandé)|je te l'ai dit|déjà dit|i (?:already )?told you/i,
+    'repetition' => /toujours pas|encore une fois|de nouveau|\bagain\b|still (?:not|doesn't|broken)/i,
+    'oubli' => /(?:tu as|t'as|t'a) oubli|n'oublie|oublie pas|you forgot|you missed/i,
+    'pourquoi' => /pourquoi (?:tu|t'as|t'a|as-tu)\b|why did you|why are you/i,
+    'arret' => /\barr[eê]te\b|\bstop\b|\A\W*attends?\b/i,
+    'refaire' => /\b(?:recommence|refai[st]|redo|annule|revert|rollback)\b/i,
+    'faux' => /c'est faux|n'importe quoi|c'est pas (?:ça|ce que)|ce n'est pas ce que|pas comme ça|\bwrong\b/i,
+    'casse' => /(?:marche|fonctionne) (?:toujours |plus )?pas|cassé|doesn't work|\bbroken\b/i,
+    'consigne' => /il fallait|t'aurais dû|tu aurais dû|tu devais|j'avais demandé|tu ne dois|ne fais (?:pas|jamais)/i
+  }.freeze
+  MACHINE_TEXT = /\A\s*(?:<command-|<local-command|<task-notification|<pasted_content|<bash-|\[Request interrupted|Caveat:)/
+  INTERRUPTED = '[Request interrupted by user'
+  REFUSED = "The user doesn't want to proceed"
+  CORRECTION_NEUTRAL_SKILLS = %w[navette-inbox navette-evidence].freeze
+  CORRECTION_SKILL_TURNS = 3
+  CORRECTION_MIN_COUNT = 3
+  CORRECTION_MIN_SESSIONS = 2
+  BROADCAST_SESSIONS = 3
+  BROADCAST_MIN_LENGTH = 40
+
+  def message_text(content)
+    [*content].filter_map do |part|
+      case part
+      when String then part
+      when Hash then part['text'] if part['type'] == 'text'
+      end
+    end.join("\n")
+  end
+
+  def content_parts(content, type)
+    [*content].grep(Hash).select { |part| part['type'] == type }
+  end
+
+  def refused?(content)
+    content_parts(content, 'tool_result').any? { |part| message_text(part['content']).start_with?(REFUSED) }
+  end
+
+  def project_name(cwd)
+    return 'inconnu' unless cwd
+    return 'home' if cwd == HOME
+
+    File.basename(cwd[%r{\A(.*)/worktrees/[^/]+}, 1] || cwd)
+  end
+
+  def correction_rows(path)
+    cached('corrections', path, file_signature([path])) do
+      state = { 'cwd' => nil, 'skill' => nil, 'tools' => [], 'humans' => 0, 'flags' => [], 'rows' => [] }
+      File.foreach(path) do |line|
+        next unless line.include?('"type":"user"') || line.include?('"tool_use"')
+
+        entry = begin
+          JSON.parse(line)
+        rescue JSON::ParserError
+          nil
+        end
+        next unless entry && !entry['isSidechain']
+
+        state['cwd'] ||= entry['cwd']
+        correction_entry(entry, path, state)
+      end
+      { 'cwd' => state['cwd'], 'rows' => state['rows'] }
+    end
+  end
+
+  def correction_entry(entry, path, state)
+    content = entry.dig('message', 'content')
+    case entry['type']
+    when 'assistant'
+      content_parts(content, 'tool_use').each do |block|
+        state['tools'] << block['name']
+        load_skill(state, block.dig('input', 'skill').to_s)
+      end
+    when 'user'
+      state['flags'] |= ['refus'] if refused?(content)
+      return if entry['isMeta'] || entry['isCompactSummary'] || entry.dig('origin', 'kind') == 'task-notification'
+
+      human_entry(entry, message_text(content), path, state)
+    end
+  end
+
+  def human_entry(entry, text, path, state)
+    return state['flags'] |= ['interruption'] if text.start_with?(INTERRUPTED)
+
+    command = text[%r{<command-name>/?([\w:.-]+)</command-name>}, 1]
+    state['skill'] = nil if command == 'clear'
+    load_skill(state, command) if command && known_skill?(command, state['cwd'])
+    return if text.strip.empty? || text.match?(MACHINE_TEXT) || text.include?('[navette]')
+
+    state['humans'] += 1
+    markers = CORRECTION_MARKERS.select { |_, pattern| text.match?(pattern) }.keys + state['flags']
+    if state['humans'] > 1 && !markers.empty?
+      normalized = text.downcase.gsub(/\s+/, ' ').strip
+      state['rows'] << {
+        'id' => entry['uuid'], 't' => epoch(entry['timestamp']), 'session' => File.basename(path, '.jsonl'),
+        'markers' => markers, 'skill' => recent_skill(state), 'tools' => state['tools'].last(6),
+        'digest' => normalized.length >= BROADCAST_MIN_LENGTH ? Digest::SHA1.hexdigest(normalized)[0, 12] : nil
+      }
+    end
+    state['tools'] = []
+    state['flags'] = []
+  end
+
+  def load_skill(state, skill)
+    return if skill.empty? || CORRECTION_NEUTRAL_SKILLS.include?(skill)
+
+    state['skill'] = skill
+    state['skill_turn'] = state['humans']
+  end
+
+  def recent_skill(state)
+    state['skill'] if state['skill'] && state['humans'] - state['skill_turn'] <= CORRECTION_SKILL_TURNS
+  end
+
+  def known_skill?(name, cwd)
+    return true if name.include?(':')
+
+    roots = Dir[File.join(HOME, '.claude{,-*}')] + [cwd && File.join(cwd, '.claude')].compact
+    roots.any? do |root|
+      File.directory?(File.join(root, 'skills', name)) || File.exist?(File.join(root, 'commands', "#{name}.md"))
+    end
+  end
+
+  def correction_key(row)
+    row['skill'] ? "correction:skill:#{row['skill']}" : "correction:project:#{row['project']}"
+  end
+
+  def corrections(since)
+    floor = Time.now.to_f - since
+    files = session_files.select { |path| File.mtime(path).to_f >= floor }
+    rows = files.each_with_index.flat_map do |path, index|
+      log_progress("#{index + 1}/#{files.size} transcripts") if (index % 100).zero?
+      data = correction_rows(path)
+      data['rows'].map { |row| row.merge('project' => project_name(data['cwd']), 'path' => path) }
+    end
+    rows.select! { |row| row['t'].to_f >= floor }
+    broadcasts = rows.select { |row| row['digest'] }.group_by { |row| row['digest'] }
+                     .select { |_, group| group.map { |row| row['session'] }.uniq.size >= BROADCAST_SESSIONS }.keys
+    rows.reject { |row| broadcasts.include?(row['digest']) }.map { |row| row.merge('key' => correction_key(row)) }
+  end
+
+  def correction_groups(rows)
+    rows.group_by { |row| row['key'] }.map do |key, group|
+      sessions = group.map { |row| row['session'] }.uniq.size
+      { 'key' => key, 'count' => group.size, 'sessions' => sessions,
+        'recurrent' => group.size >= CORRECTION_MIN_COUNT && sessions >= CORRECTION_MIN_SESSIONS,
+        'projects' => counts(group.map { |row| row['project'] }),
+        'markers' => counts(group.flat_map { |row| row['markers'] }) }
+    end.sort_by { |group| [-group['count'], group['key']] }
+  end
+
+  def recurrent_first(groups)
+    groups.select { |group| group['recurrent'] }.sort_by.with_index do |group, index|
+      [group['key'].start_with?('correction:skill:') ? 0 : 1, index]
+    end
+  end
+
+  def counts(values)
+    values.group_by(&:itself).map { |value, same| [value, same.size] }.sort_by { |value, count| [-count, value] }.to_h
+  end
+
+  def tally_line(counts)
+    counts.map { |name, count| "#{name} #{count}" }.join(', ')
+  end
+
+  def correction_line(group)
+    "#{group['key']}\t#{group['count']} corrections dans #{group['sessions']} sessions — " \
+      "projets : #{tally_line(group['projects'])} — signaux : #{tally_line(group['markers'])}"
+  end
+
+  def corrections_report(groups, rows, since, fresh: nil)
+    lines = []
+    if fresh
+      lines << 'Groupes récurrents nouveaux :'
+      lines.concat(fresh.map { |group| correction_line(group) })
+      lines << ''
+    end
+    lines << "Toutes les clés sur #{duration(since)} (#{rows.size} candidats, " \
+             "#{rows.map { |row| row['session'] }.uniq.size} sessions) :"
+    lines.concat(groups.first(15).map { |group| correction_line(group) })
+  end
+
+  def correction_show(rows, key)
+    rows.select { |row| row['key'] == key }.sort_by { |row| row['t'] }.map do |row|
+      entry = File.foreach(row['path']).lazy.select { |line| line.include?(row['id']) }
+                  .map { |line| JSON.parse(line) }.find { |item| item['uuid'] == row['id'] }
+      text = entry ? message_text(entry.dig('message', 'content')).strip : '(message introuvable)'
+      "#{Time.at(row['t']).strftime('%Y-%m-%d %H:%M')}  #{row['project']}  session #{row['session'][0, 8]}  " \
+        "signaux : #{row['markers'].join(', ')}  outils avant : #{row['tools'].join(', ')}\n  " \
+        "#{text[0, 600].gsub("\n", "\n  ")}\n  transcript : #{row['path']}"
+    end
+  end
 end
 
 USAGE = <<~TEXT
@@ -1262,9 +1456,21 @@ USAGE = <<~TEXT
                             --new keeps those `ags seen` has not handed yet
     digest --out DIR        Write index.html, data.json and topics.csv: the
                             page to publish, with the raw numbers
+    corrections             Messages where the user corrects an agent (negation,
+                            repetition, "pourquoi tu", redo, interruption, refused
+                            tool), in every project over --since (default: 14d),
+                            grouped by key: the last skill loaded before the
+                            message (correction:skill:NAME), else the project
+                            (correction:project:NAME). Prints counts only, never
+                            a message; --new keeps the 3 recurrent groups (3
+                            corrections in 2 sessions) neither handed by
+                            `ags seen` in 14 days nor rejected, and exits 1
+                            when there is none (ags precheck)
+    corrections show KEY    The messages of one key, with their transcript:
+                            local reading only, never to copy elsewhere
     reject KEY --reason TEXT
-                            Keep a finding out of findings --new for 90 days
-                            (an improvement proposal turned down)
+                            Keep a finding or a correction key out of --new for
+                            90 days (an improvement proposal turned down)
     doctor                  Check the token totals still reconcile with Claude
                             Code's own, which catches a transcript format change;
                             fails when over 5% of the sessions miss tokens
@@ -1276,7 +1482,7 @@ USAGE = <<~TEXT
     --at DATE               Cut date for compare instead of the last commit
     --new                   With findings: the 3 with the most at stake whose
                             keys were neither handed by `ags seen` in 28 days
-                            nor rejected
+                            nor rejected; with corrections, see above
     --reason TEXT           With reject: why
     --out DIR               With digest: where to write the page
     --json                  Print JSON
@@ -1287,7 +1493,7 @@ USAGE = <<~TEXT
     DOTFILES_DIR                Repository read by compare (default: ~/dotfiles)
 TEXT
 
-options = { since: 30 * 86_400, project: nil, skill: nil, at: nil, json: false, new: false, out: nil, reason: nil }
+options = { since: nil, project: nil, skill: nil, at: nil, json: false, new: false, out: nil, reason: nil }
 parser = OptionParser.new do |opts|
   opts.on('--since VALUE') { |value| options[:since] = WorkflowMetrics.parse_duration(value) }
   opts.on('--project NAME') { |value| options[:project] = value }
@@ -1312,11 +1518,27 @@ rescue OptionParser::ParseError => e
 end
 
 command = arguments.shift
+options[:since] ||= 30 * 86_400 unless command == 'corrections'
 emit = lambda do |data, lines|
   puts options[:json] ? JSON.pretty_generate(data) : lines
 end
 
 case command
+when 'corrections'
+  since = options[:since] || (14 * 86_400)
+  rows = WorkflowMetrics.corrections(since)
+  if arguments.first == 'show'
+    key = arguments[1] or abort 'workflow-metrics: corrections show needs a key'
+    puts WorkflowMetrics.correction_show(rows, key)
+    exit 0
+  end
+  groups = WorkflowMetrics.correction_groups(rows)
+  fresh = options[:new] ? WorkflowMetrics.unseen(WorkflowMetrics.recurrent_first(groups), 3, ttl: '14d') : nil
+  if fresh&.empty?
+    puts 'aucune correction récurrente nouvelle'
+    exit 1
+  end
+  emit.call({ 'new' => fresh, 'groups' => groups }, WorkflowMetrics.corrections_report(groups, rows, since, fresh: fresh))
 when 'show'
   wanted = arguments.first or abort 'workflow-metrics: show needs a topic'
   topic = WorkflowMetrics.find_topic(WorkflowMetrics.topics, wanted)

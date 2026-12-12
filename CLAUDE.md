@@ -70,7 +70,7 @@ block-secrets, block-hook-bypass and block-plan-only hooks, global
 git hooks, herdr-dispatch queue, answers and VERSION bump, new tabs and Claude accounts,
 the account dclaude picks for a folder,
 cve-watch outbound requests, memory and version commands, meeting-watch renames and
-what it lists, rubocop-ratchet quotas,
+what it lists, the corrections workflow-metrics hands to correction-watch, rubocop-ratchet quotas,
 the opt-in of the global RuboCop cops, the keychain entry, throttle
 and token handling of ai-usage, dotfiles-test's selection of
 the tests of a diff);
