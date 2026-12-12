@@ -11,7 +11,7 @@ outside the dotfiles; `herdr-dispatch --help` lists every option.
 
 ```
 $ herdr-dispatch version
-herdr-dispatch 1.1.0
+herdr-dispatch 1.1.1
 job-format 2
 protocol 1
 ```

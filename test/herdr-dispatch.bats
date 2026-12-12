@@ -596,7 +596,7 @@ idle|From the iPhone"
   printf 'x' | "$DISPATCH" enqueue --workspace wB --pane wB:pG > /dev/null
   run bash -c "'$DISPATCH' status 2> /dev/null"
   assert_equal "$(printf '%s\n' "$output" | awk -F '\t' '{ print NF }')" "7"
-  assert_equal "$("$DISPATCH" version)" "herdr-dispatch 1.1.0
+  assert_equal "$("$DISPATCH" version)" "herdr-dispatch 1.1.1
 job-format 2
 protocol 1"
 }
@@ -871,4 +871,12 @@ idle|Running request"
   run "$DISPATCH" enqueue --new-tab demo --start
   assert_equal "$status" 2
   assert_equal "$(job_states)" ""
+}
+
+@test "a job whose error holds bytes invalid in UTF-8 shows in status as valid UTF-8" {
+  job="$(sent_job)"
+  wait_until 15 '[[ "$(job_states)" == "sent " ]]'
+  printf 'pane run: $'"'"'Acme\xe2\\200\\224main'"'"'' > "$HERDR_DISPATCH_STATE_DIR/jobs/$job/error"
+  run env LC_ALL=en_US.UTF-8 "$DISPATCH" status
+  assert_equal "$status|$(printf '%s\n' "$output" | LC_ALL=en_US.UTF-8 cut -f1,5)" "0|$job	$(printf 'pane run: $'"'"'Acme\xef\xbf\xbd\\200\\224main'"'"'')"
 }

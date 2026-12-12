@@ -15,7 +15,7 @@ PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.bin:$HOME/.local/bin:$HOME/.
 export PATH
 unset CDPATH
 
-VERSION="1.1.0"
+VERSION="1.1.1"
 JOB_FORMAT=2
 SEND_JOB_FORMAT=1
 PROTOCOL=1
@@ -757,6 +757,10 @@ run_queue() {
   prune_jobs
 }
 
+one_utf8_line() {
+  perl -0777 -MEncode -pe '$_ = encode("UTF-8", decode("UTF-8", $_)); tr/\t\n/  /'
+}
+
 print_status() {
   local job_dir error answered
   prune_jobs
@@ -765,7 +769,7 @@ print_status() {
     [[ -d "$job_dir" ]] || continue
     case "$job_dir" in *.tmp) continue ;; esac
     error=""
-    [[ ! -f "$job_dir/error" ]] || error="$(tr '\t\n' '  ' < "$job_dir/error")"
+    [[ ! -f "$job_dir/error" ]] || error="$(one_utf8_line < "$job_dir/error")"
     answered=""
     [[ ! -f "$job_dir/answer" ]] || answered="answered"
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
@@ -789,7 +793,7 @@ store_answer() {
   local job_id="$1" job_dir hook="$HOOKS_DIR/answered" hooked
   job_dir="$(job_dir_of "$job_id")" || exit $?
   cat > "$job_dir/answer.tmp"
-  if [[ -z "$(head -n 1 "$job_dir/answer.tmp" | tr -d '[:space:]')" ]]; then
+  if [[ -z "$(head -n 1 "$job_dir/answer.tmp" | LC_ALL=C tr -d '[:space:]')" ]]; then
     rm -f "$job_dir/answer.tmp"
     refuse "empty answer or no summary on the first line"
   fi
