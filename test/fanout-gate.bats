@@ -1,0 +1,187 @@
+#!/usr/bin/env bats
+#
+# fanout-gate caps the sessions of a fan-out active at once: a bug
+# either lets fifty sessions start together again, slowing every CI of
+# the machine, or holds the rest of a batch forever, both unnoticed
+# until someone looks at the tabs.
+#
+
+load helpers
+
+setup() {
+  local jq_path
+  jq_path="$(command -v jq)"
+  setup_sandbox
+  export FANOUT_GATE_STATE_DIR="$BATS_TEST_TMPDIR/state"
+  export FANOUT_GATE_POLL_SECONDS=0.1
+  export FANOUT_GATE_PROBE_SECONDS=0
+  unset FANOUT_GATE_LIMIT FANOUT_GATE_IDLE_GRACE FANOUT_GATE_MAX_HOLD HERDR_PANE_ID
+  GATE="$REPO_ROOT/bin/fanout-gate"
+  WORK="$BATS_TEST_TMPDIR/work"
+  mkdir -p "$WORK"
+  ln -s "$jq_path" "$STUB_DIR/jq"
+  stub herdr "pane=\"\$3\"; state=\"\$(cat \"$WORK/agent-\$pane\" 2> /dev/null || echo working)\"; printf '{\"result\":{\"pane\":{\"agent_status\":\"%s\"}}}\n' \"\$state\""
+  stub ci-slot "cat \"$WORK/ci-slot-status\" 2> /dev/null || true"
+}
+
+teardown() {
+  pkill -f "$WORK" 2> /dev/null || true
+  sleep 0.2
+  pkill -9 -f "$WORK" 2> /dev/null || true
+}
+
+session() {
+  local name="$1"
+  shift
+  mkdir -p "$WORK/wt-$name"
+  HERDR_PANE_ID="pane-$name" "$GATE" run -n "$name" "$@" -- bash -c "cd $WORK/wt-$name; touch $WORK/$name.started; until [ -f $WORK/done-$name ]; do sleep 0.05; done" 2> "$WORK/$name.err" &
+  echo "$!" > "$WORK/$name.pid"
+}
+
+wait_for() {
+  local tries=0
+  until [[ -e "$1" ]]; do
+    tries=$((tries + 1))
+    if [[ "$tries" -gt 100 ]]; then
+      echo "timed out waiting for: $1"
+      "$GATE" status || true
+      return 1
+    fi
+    sleep 0.05
+  done
+}
+
+stays_absent() {
+  sleep 1
+  [[ ! -e "$1" ]]
+}
+
+queued() {
+  local tries=0
+  until "$GATE" status | sed -n '/^waiting:/,$p' | grep -q " $1\$"; do
+    tries=$((tries + 1))
+    [[ "$tries" -lt 100 ]] || { echo "$1 never queued"; "$GATE" status; return 1; }
+    sleep 0.05
+  done
+}
+
+@test "ten sessions of a fan-out start at once, the eleventh waits" {
+  local index
+  for index in 1 2 3 4 5 6 7 8 9 10; do
+    session "s$index"
+  done
+  for index in 1 2 3 4 5 6 7 8 9 10; do
+    wait_for "$WORK/s$index.started"
+  done
+  session s11
+  queued s11
+  stays_absent "$WORK/s11.started"
+  assert_contains "$(cat "$WORK/s11.err")" "queued, 1 in line, 10/10 sessions active"
+}
+
+@test "a waiting session starts as soon as an active one ends" {
+  session a --limit 1
+  wait_for "$WORK/a.started"
+  session b --limit 1
+  stays_absent "$WORK/b.started"
+  touch "$WORK/done-a"
+  wait_for "$WORK/b.started"
+}
+
+@test "a session that crashes gives its slot back" {
+  session a --limit 1
+  wait_for "$WORK/a.started"
+  session b --limit 1
+  queued b
+  kill -9 "$(cat "$WORK/a.pid")"
+  wait_for "$WORK/b.started"
+}
+
+@test "waiting sessions start in the order they were launched" {
+  session a --limit 1
+  wait_for "$WORK/a.started"
+  session b --limit 1
+  queued b
+  session c --limit 1
+  queued c
+  touch "$WORK/done-a"
+  wait_for "$WORK/b.started"
+  stays_absent "$WORK/c.started"
+}
+
+@test "a session closed while waiting leaves the line" {
+  session a --limit 1
+  wait_for "$WORK/a.started"
+  session b --limit 1
+  queued b
+  session c --limit 1
+  queued c
+  kill "$(cat "$WORK/b.pid")"
+  touch "$WORK/done-a"
+  wait_for "$WORK/c.started"
+}
+
+@test "the limit is set by FANOUT_GATE_LIMIT" {
+  export FANOUT_GATE_LIMIT=2
+  session a
+  session b
+  wait_for "$WORK/a.started"
+  wait_for "$WORK/b.started"
+  session c
+  stays_absent "$WORK/c.started"
+}
+
+@test "a session waiting on the user past the grace period stops holding the batch" {
+  export FANOUT_GATE_IDLE_GRACE=1
+  session a --limit 1
+  wait_for "$WORK/a.started"
+  echo idle > "$WORK/agent-pane-a"
+  session b --limit 1
+  wait_for "$WORK/b.started"
+  [[ -e "$WORK/a.started" ]]
+  assert_contains "$("$GATE" status)" "a  [released: idle]"
+}
+
+@test "a session idle while its local CI runs in ci-slot keeps its slot" {
+  export FANOUT_GATE_IDLE_GRACE=1
+  session a --limit 1
+  wait_for "$WORK/a.started"
+  echo idle > "$WORK/agent-pane-a"
+  mkdir -p "$WORK/wt-a/spec"
+  echo "    3     34s  pid 1       bulk   rspec  ($WORK/wt-a/spec)  [observed, declared 4]" > "$WORK/ci-slot-status"
+  session b --limit 1
+  sleep 2
+  [[ ! -e "$WORK/b.started" ]]
+  rm "$WORK/ci-slot-status"
+  wait_for "$WORK/b.started"
+}
+
+@test "a session back at work after its release counts again and holds back new ones" {
+  export FANOUT_GATE_IDLE_GRACE=1
+  session a --limit 1
+  wait_for "$WORK/a.started"
+  echo idle > "$WORK/agent-pane-a"
+  session b --limit 1
+  wait_for "$WORK/b.started"
+  echo working > "$WORK/agent-pane-a"
+  session c --limit 1
+  stays_absent "$WORK/c.started"
+  touch "$WORK/done-b"
+  stays_absent "$WORK/c.started"
+  touch "$WORK/done-a"
+  wait_for "$WORK/c.started"
+}
+
+@test "a session busy past the longest hold stops holding the batch" {
+  export FANOUT_GATE_MAX_HOLD=1
+  session a --limit 1
+  wait_for "$WORK/a.started"
+  session b --limit 1
+  wait_for "$WORK/b.started"
+}
+
+@test "an unknown option is refused before queueing" {
+  run "$GATE" run --bogus -- true
+  [ "$status" -eq 2 ]
+  assert_contains "$output" "unknown option"
+}

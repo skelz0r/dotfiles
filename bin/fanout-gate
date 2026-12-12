@@ -1,0 +1,347 @@
+#!/usr/bin/env bash
+#
+# fanout-gate - Keep at most N sessions of a fan-out active at once, the
+# others waiting in their own tab until one of them is done
+#
+
+[[ -n "${BASH_VERSION:-}" ]] || { echo "fanout-gate needs bash" >&2; exit 2; }
+
+set -euo pipefail
+
+RED='\033[0;31m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+GREEN='\033[0;32m'
+NC='\033[0m'
+
+STATE_DIR="${FANOUT_GATE_STATE_DIR:-$HOME/.local/state/fanout-gate}"
+HOLDERS_DIR="$STATE_DIR/holders"
+QUEUE_DIR="$STATE_DIR/queue"
+LOCK_FILE="$STATE_DIR/lock"
+COUNTER_FILE="$STATE_DIR/counter"
+PROBED_FILE="$STATE_DIR/probed_at"
+DEFAULT_LIMIT=10
+POLL_SECONDS="${FANOUT_GATE_POLL_SECONDS:-15}"
+PROBE_SECONDS="${FANOUT_GATE_PROBE_SECONDS:-15}"
+IDLE_STATES=" idle done blocked "
+
+usage() {
+  cat << EOF
+Usage: $(basename "$0") COMMAND [ARGS]
+
+Keep at most N sessions of a fan-out (/start --bulk, an ags job handing
+an audit or a review to many worktrees) active at once. Each session is
+launched through 'run' in its own tab: it waits there, outside the
+ci-slot queue, and starts in arrival order once fewer than N sessions
+are active. One pool for every fan-out of this machine.
+
+Commands:
+  run [OPTIONS] -- COMMAND...   Wait for a slot, then exec COMMAND (the
+                                setup script and dclaude), which keeps
+                                the slot while it is active
+  status                        Print the limit, the active sessions and
+                                the waiting ones
+
+Options of run:
+  -n, --name NAME       Label shown by status (default: COMMAND)
+  -l, --limit N         Active sessions at most (default:
+                        FANOUT_GATE_LIMIT, else $DEFAULT_LIMIT). The waiter
+                        reads it when admitted, so set it in the shell
+                        of the tabs, not in the caller
+  -h, --help            Show this help message
+
+A session stops counting as active when:
+  - its process exited (crashed, tab closed, /cleanup done);
+  - its herdr agent stayed idle, done or blocked (waiting on the user,
+    a review, a question) for FANOUT_GATE_IDLE_GRACE (default 15m),
+    with no ci-slot step running or queued under its directory: a
+    session waiting on its local CI keeps its slot;
+  - it held its slot for FANOUT_GATE_MAX_HOLD (default 4h), whatever
+    its state: the safety net under tmux, which gives no agent state.
+A session released as idle counts again once its agent works or a
+ci-slot step runs under its directory (back from the user, or from a
+CI watched in the background): the active ones may then exceed the
+limit for a while, and nothing new starts until they drop below it.
+A session waiting on the user never blocks the batch.
+
+Environment:
+  FANOUT_GATE_LIMIT, FANOUT_GATE_IDLE_GRACE, FANOUT_GATE_MAX_HOLD
+  FANOUT_GATE_STATE_DIR   State (default: ~/.local/state/fanout-gate)
+
+Examples:
+  fanout-gate run -n cve-rails -- bash /tmp/start-cve-rails.sh
+  FANOUT_GATE_LIMIT=4 fanout-gate run -- bash launcher.sh
+  fanout-gate status
+EOF
+}
+
+die() {
+  echo -e "${RED}fanout-gate: $*${NC}" >&2
+  exit 2
+}
+
+seconds_of() {
+  local value="$1"
+  case "$value" in
+    *[!0-9smh]* | "" | [smh]*) die "bad duration: $value" ;;
+    *h) echo "$((${value%h} * 3600))" ;;
+    *m) echo "$((${value%m} * 60))" ;;
+    *s) echo "${value%s}" ;;
+    *) echo "$value" ;;
+  esac
+}
+
+positive_integer() {
+  [[ "$1" =~ ^[1-9][0-9]*$ ]] || die "$2 must be a positive integer: $1"
+}
+
+alive() {
+  [[ -n "$1" ]] && kill -0 "$1" 2> /dev/null
+}
+
+lock() {
+  local owner
+  mkdir -p "$HOLDERS_DIR" "$QUEUE_DIR"
+  until ln -s "$$" "$LOCK_FILE" 2> /dev/null; do
+    owner="$(readlink "$LOCK_FILE" 2> /dev/null || true)"
+    if [[ -n "$owner" ]] && ! alive "$owner"; then
+      rm -f "$LOCK_FILE"
+      continue
+    fi
+    sleep 0.05
+  done
+}
+
+unlock() {
+  rm -f "$LOCK_FILE"
+}
+
+load_entry() {
+  ENTRY_PID="" ENTRY_NAME="" ENTRY_PANE="" ENTRY_LIMIT="" ENTRY_SINCE="" ENTRY_IDLE_SINCE="" ENTRY_RELEASED=""
+  local key value
+  while IFS='=' read -r key value; do
+    case "$key" in
+      pid) ENTRY_PID="$value" ;;
+      name) ENTRY_NAME="$value" ;;
+      pane) ENTRY_PANE="$value" ;;
+      limit) ENTRY_LIMIT="$value" ;;
+      since) ENTRY_SINCE="$value" ;;
+      idle_since) ENTRY_IDLE_SINCE="$value" ;;
+      released) ENTRY_RELEASED="$value" ;;
+    esac
+  done < "$1"
+}
+
+write_entry() {
+  local file="$1"
+  printf 'pid=%s\nname=%s\npane=%s\nlimit=%s\nsince=%s\nidle_since=%s\nreleased=%s\n' \
+    "$ENTRY_PID" "$ENTRY_NAME" "$ENTRY_PANE" "$ENTRY_LIMIT" "$ENTRY_SINCE" "$ENTRY_IDLE_SINCE" "$ENTRY_RELEASED" > "$file.tmp"
+  mv "$file.tmp" "$file"
+}
+
+agent_state() {
+  local pane="$1"
+  [[ -n "$pane" ]] && command -v herdr > /dev/null || return 0
+  herdr pane get "$pane" 2> /dev/null | jq -r '.result.pane.agent_status // empty' 2> /dev/null || true
+}
+
+process_cwd() {
+  lsof -a -p "$1" -d cwd -Fn 2> /dev/null | sed -n 's/^n//p' | head -n 1
+}
+
+ci_slot_dirs() {
+  local dir
+  command -v ci-slot > /dev/null || return 0
+  ci-slot status 2> /dev/null | sed -n 's|.*  (\(/[^)]*\)).*|\1|p' | while IFS= read -r dir; do
+    (cd "$dir" 2> /dev/null && pwd -P) || echo "$dir"
+  done
+}
+
+uses_ci_slot() {
+  local cwd="$1" dirs="$2" dir
+  [[ -n "$cwd" ]] || return 1
+  while IFS= read -r dir; do
+    [[ -n "$dir" ]] || continue
+    [[ "$dir" == "$cwd" || "$dir" == "$cwd"/* ]] && return 0
+  done <<< "$dirs"
+  return 1
+}
+
+probe_due() {
+  local last now
+  now="$(date +%s)"
+  last="$(cat "$PROBED_FILE" 2> /dev/null || echo 0)"
+  ((now - last >= PROBE_SECONDS))
+}
+
+reap_queue() {
+  local entry
+  for entry in "$QUEUE_DIR"/*; do
+    [[ -f "$entry" ]] || continue
+    load_entry "$entry"
+    alive "$ENTRY_PID" || rm -f "$entry"
+  done
+}
+
+review_holders() {
+  local probe=false entry now state ci_dirs="" idle_grace max_hold
+  idle_grace="$(seconds_of "${FANOUT_GATE_IDLE_GRACE:-15m}")"
+  max_hold="$(seconds_of "${FANOUT_GATE_MAX_HOLD:-4h}")"
+  now="$(date +%s)"
+  if probe_due; then
+    probe=true
+    ci_dirs="$(ci_slot_dirs)"
+    echo "$now" > "$PROBED_FILE"
+  fi
+  for entry in "$HOLDERS_DIR"/*; do
+    [[ -f "$entry" ]] || continue
+    load_entry "$entry"
+    if ! alive "$ENTRY_PID"; then
+      rm -f "$entry"
+      continue
+    fi
+    [[ "$ENTRY_RELEASED" != "max-hold" ]] || continue
+    if ((now - ENTRY_SINCE >= max_hold)); then
+      ENTRY_RELEASED="max-hold"
+      write_entry "$entry"
+      continue
+    fi
+    [[ "$probe" == true ]] || continue
+    state="$(agent_state "$ENTRY_PANE")"
+    if [[ -n "$state" && "$IDLE_STATES" == *" $state "* ]] && ! uses_ci_slot "$(process_cwd "$ENTRY_PID")" "$ci_dirs"; then
+      ENTRY_IDLE_SINCE="${ENTRY_IDLE_SINCE:-$now}"
+      ((now - ENTRY_IDLE_SINCE < idle_grace)) || ENTRY_RELEASED="idle"
+    else
+      ENTRY_IDLE_SINCE="" ENTRY_RELEASED=""
+    fi
+    write_entry "$entry"
+  done
+}
+
+active_count() {
+  local entry count=0
+  for entry in "$HOLDERS_DIR"/*; do
+    [[ -f "$entry" ]] || continue
+    load_entry "$entry"
+    [[ -n "$ENTRY_RELEASED" ]] || count=$((count + 1))
+  done
+  echo "$count"
+}
+
+rank_of() {
+  local ticket="$1" entry rank=0
+  for entry in "$QUEUE_DIR"/*; do
+    [[ -f "$entry" ]] || continue
+    [[ "$entry" != "$ticket" ]] || { echo "$rank"; return 0; }
+    rank=$((rank + 1))
+  done
+  echo "$rank"
+}
+
+next_ticket() {
+  local counter
+  counter="$(cat "$COUNTER_FILE" 2> /dev/null || echo 0)"
+  counter=$((counter + 1))
+  echo "$counter" > "$COUNTER_FILE"
+  printf '%s/%012d' "$QUEUE_DIR" "$counter"
+}
+
+try_admit() {
+  local ticket="$1" limit="$2" active rank
+  reap_queue
+  review_holders
+  active="$(active_count)"
+  rank="$(rank_of "$ticket")"
+  if ((rank < limit - active)); then
+    load_entry "$ticket"
+    ENTRY_SINCE="$(date +%s)"
+    write_entry "$HOLDERS_DIR/${ticket##*/}"
+    rm -f "$ticket"
+    return 0
+  fi
+  WAIT_RANK=$((rank + 1)) WAIT_ACTIVE="$active"
+  return 1
+}
+
+run_command() {
+  local name="" limit="${FANOUT_GATE_LIMIT:-$DEFAULT_LIMIT}" ticket shown=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -n | --name) name="${2:?--name needs a value}"; shift 2 ;;
+      -l | --limit) limit="${2:?--limit needs a value}"; shift 2 ;;
+      -h | --help) usage; exit 0 ;;
+      --) shift; break ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+  [[ $# -gt 0 ]] || die "run needs a command after --"
+  positive_integer "$limit" "the limit"
+  name="${name:-$*}"
+
+  lock
+  ticket="$(next_ticket)"
+  ENTRY_PID="$$" ENTRY_NAME="$name" ENTRY_PANE="${HERDR_PANE_ID:-}" ENTRY_LIMIT="$limit" ENTRY_SINCE="$(date +%s)" ENTRY_IDLE_SINCE="" ENTRY_RELEASED=""
+  write_entry "$ticket"
+  unlock
+  trap 'rm -f "$ticket"; exit 130' INT TERM HUP
+
+  while true; do
+    lock
+    if try_admit "$ticket" "$limit"; then
+      unlock
+      break
+    fi
+    unlock
+    if [[ "$shown" != "$WAIT_RANK/$WAIT_ACTIVE" ]]; then
+      echo -e "${YELLOW}fanout-gate: queued, ${WAIT_RANK} in line, ${WAIT_ACTIVE}/${limit} sessions active${NC} ($name)" >&2
+      shown="$WAIT_RANK/$WAIT_ACTIVE"
+    fi
+    sleep "$POLL_SECONDS"
+  done
+  trap - INT TERM HUP
+  echo -e "${GREEN}fanout-gate: started${NC} ($name)" >&2
+  export FANOUT_GATE_HELD=1
+  exec "$@"
+}
+
+print_section() {
+  local title="$1" dir="$2" entry now line
+  now="$(date +%s)"
+  echo -e "${BLUE}$title:${NC}"
+  for entry in "$dir"/*; do
+    [[ -f "$entry" ]] || continue
+    load_entry "$entry"
+    alive "$ENTRY_PID" || continue
+    line="$(printf '  %6ss  pid %-7s limit %-3s %s' "$((now - ENTRY_SINCE))" "$ENTRY_PID" "${ENTRY_LIMIT:-?}" "$ENTRY_NAME")"
+    if [[ -n "$ENTRY_RELEASED" ]]; then
+      line+="  [released: $ENTRY_RELEASED]"
+    elif [[ -n "$ENTRY_IDLE_SINCE" ]]; then
+      line+="  [idle $((now - ENTRY_IDLE_SINCE))s]"
+    fi
+    echo "$line"
+  done
+}
+
+status_command() {
+  [[ "${1:-}" != "-h" && "${1:-}" != "--help" ]] || { usage; exit 0; }
+  [[ -t 1 ]] || { BLUE=""; NC=""; }
+  lock
+  reap_queue
+  review_holders
+  echo "active: $(active_count)"
+  print_section "sessions" "$HOLDERS_DIR"
+  print_section "waiting" "$QUEUE_DIR"
+  unlock
+}
+
+main() {
+  case "${1:-}" in
+    run) shift; run_command "$@" ;;
+    status) shift; status_command "$@" ;;
+    -h | --help) usage ;;
+    "") usage >&2; exit 2 ;;
+    *) die "unknown command: $1" ;;
+  esac
+}
+
+main "$@"
