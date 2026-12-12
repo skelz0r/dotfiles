@@ -116,3 +116,35 @@ two_sessions_corrected_after_pr_proof() {
 
   [ "$status" -eq 1 ]
 }
+
+@test "under ags, only the keys ags seen has not handed yet are listed" {
+  two_sessions_corrected_after_pr_proof
+  transcript s3
+  human "Publie la page"
+  skill upload-assets
+  human "non, protège-la par mot de passe"
+  human "pourquoi tu l'as mise en public"
+  transcript s4
+  human "Publie la page"
+  skill upload-assets
+  human "non, refais l'upload dans le bon dossier"
+  stub ags 'grep -v "^correction:skill:pr-proof$" || true'
+  export AGS_STAGED_STATE_DIR="$BATS_TEST_TMPDIR/staged"
+
+  run "$REPO_ROOT/bin/workflow-metrics" corrections --new
+
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "Groupes récurrents nouveaux :"$'\n'"correction:skill:upload-assets"$'\t'
+  [[ "$(sed -n '2,3p' <<< "$output")" != *"pr-proof"* ]]
+}
+
+@test "a failing ags seen is an error, not a quiet skip" {
+  two_sessions_corrected_after_pr_proof
+  stub ags 'echo "state unreadable" >&2; exit 2'
+  export AGS_STAGED_STATE_DIR="$BATS_TEST_TMPDIR/staged"
+
+  run --separate-stderr "$REPO_ROOT/bin/workflow-metrics" corrections --new
+
+  [ "$status" -ne 0 ]
+  assert_contains "$stderr" "ags seen failed: state unreadable"
+}

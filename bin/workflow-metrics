@@ -1056,14 +1056,17 @@ module WorkflowMetrics
   def unseen(found, limit, ttl: '28d')
     rejected = rejected_keys
     candidates = found.reject { |item| rejected.include?(item['key']) }
-    return candidates.first(limit) unless ENV['AGS_STAGED_STATE_DIR'] && system('command -v ags >/dev/null 2>&1')
+    staged = ENV['AGS_STAGED_STATE_DIR'].to_s
+    return candidates.first(limit) if staged.empty? || !system('command -v ags >/dev/null 2>&1')
 
     fresh = []
     candidates.each do |item|
       break if fresh.size >= limit
 
-      out, _err, status = Open3.capture3('ags', 'seen', '--ttl', ttl, stdin_data: "#{item['key']}\n")
-      fresh << item if status.success? && out.split("\n").map(&:strip).include?(item['key'])
+      out, err, status = Open3.capture3('ags', 'seen', '--ttl', ttl, stdin_data: "#{item['key']}\n")
+      raise "ags seen failed: #{err.strip}" unless status.success?
+
+      fresh << item if out.split("\n").map(&:strip).include?(item['key'])
     end
     fresh
   end
