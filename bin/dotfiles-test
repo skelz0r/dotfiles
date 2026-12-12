@@ -171,6 +171,7 @@ pick_for_path() {
       if [[ "$name" == herdr-dispatch ]]; then
         pick_bats test/ci-watch.bats test/review-watch.bats
       fi
+      [[ "$name" != ci-slot-report ]] || pick_bats test/ci-slot.bats
       ;;
     install.sh|symlink.sh)
       pick_help_others

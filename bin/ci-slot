@@ -16,6 +16,9 @@ DIM='\033[2m'
 NC='\033[0m'
 
 STATE_DIR="${CI_SLOT_STATE_DIR:-$HOME/.local/state/ci-slot}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPORTS_DIR="$STATE_DIR/reports"
+REPORT_MAX_AGE_MINUTES=1440
 HOLDERS_DIR="$STATE_DIR/holders"
 QUEUE_DIR="$STATE_DIR/queue"
 OBSERVED_DIR="$STATE_DIR/observed"
@@ -51,6 +54,7 @@ room for it, by priority then in arrival order.
 Commands:
   run [OPTIONS] -- COMMAND...   Wait for room, run COMMAND, give the room
                                 back when it exits; exits with its status
+  help report                   Print the JUnit command of each test tool
   status [--human]              Print the capacity, the running steps and
                                 the waiting ones; --human (-H) for a
                                 person: durations in minutes, worktrees
@@ -69,6 +73,11 @@ Options of run:
   --declared            Always admit with the declared weight, never the
                         observed one: for a step that only holds the room
                         while its work runs elsewhere
+  --step STEP           Step recorded in the history (default: NAME
+                        without its leading project and worktree words)
+  --inputs-hash HASH    Fingerprint of what the step reads, recorded in
+                        the history: runs of a dirty worktree with the
+                        same hash count as the same state
   -t, --timeout DURATION
                         Kill COMMAND once it ran this long, its wait for
                         room left out: N seconds, or Ns, Nm, Nh; 0 for
@@ -79,6 +88,31 @@ Options of run:
 A run started from within another run (CI_SLOT_HELD set) does not wait:
 the outer run already holds the room and its timeout, so only an
 explicit --timeout applies.
+
+Test reports: run exports CI_SLOT_REPORT_DIR, an empty directory of
+its own, to COMMAND. A step that runs tests writes zero or more JUnit
+XML files (*.xml, any depth) there, besides its usual output, never
+instead of it. Once COMMAND exits and the room is given back, ci-slot
+reads them in the background (ci-slot-report, Ruby) and adds to its
+history line the number of tests, failures and skipped ones and the
+names of the failed tests, then deletes the directory. A missing or
+unreadable report is ignored: it never changes the exit status nor
+delays the room. Without CI_SLOT_REPORT_DIR (GitHub Actions, a run
+without ci-slot) a step writes no report and behaves as before. Use
+the standard JUnit reporter of each tool, never a home-made format:
+ci-slot help report lists them. ci-slot never parses test output: only
+the JUnit XML counts. A run nested in another one keeps the outer
+directory, so its reports count for the outer step.
+
+History: one JSON line per run in history-YYYY-MM.jsonl of the state
+directory (history.jsonl before 2026-12), read by workflow-metrics:
+name, cwd, weight, priority, queued_at, started_at, ended_at, status,
+then project, worktree, step, commit and dirty (git state read as
+COMMAND starts, so files it writes at once may count as changes),
+inputs_hash, declared_weight, cores, load_at_start,
+wall_ms, cpu_ms (CPU time of COMMAND and its descendants), and with a
+report: reports, tests, failures, skipped, failed_tests,
+failed_truncated, tests_digest. Fields are only ever added.
 
 A command past its timeout gets TERM, so its own traps can clean up
 (simulators, servers), then KILL after CI_SLOT_KILL_GRACE_SECONDS
@@ -120,9 +154,8 @@ Environment:
   CI_SLOT_CAPACITY     Total weight (default: 7/8 of the cores)
   CI_SLOT_MAX_LOAD     1 minute load above which nothing starts
                        (default: the cores, 0 disables)
-  CI_SLOT_STATE_DIR    State (default: ~/.local/state/ci-slot); each run
-                       appends its queue wait, run time and exit status
-                       to history.jsonl there, read by workflow-metrics
+  CI_SLOT_STATE_DIR    State and history (default: ~/.local/state/ci-slot)
+  CI_SLOT_REPORT_DIR   Set by run for COMMAND: where to write JUnit XML
   CI_SLOT_OBSERVED_MIN_SECONDS
                        Shortest run learned (default: 5)
   CI_SLOT_TIMEOUT      Default timeout of run (default: 30m, 0 for none)
@@ -137,17 +170,52 @@ error.
 EOF
 }
 
+report_help() {
+  cat << 'EOF'
+JUnit report of each test tool, written to CI_SLOT_REPORT_DIR only
+when it is set (ci-slot run exports it), next to the usual output:
+
+  rspec       gem rspec_junit_formatter, then
+              rspec --format progress \
+                ${CI_SLOT_REPORT_DIR:+--format RspecJunitFormatter --out "$CI_SLOT_REPORT_DIR/rspec.xml"}
+              parallel_tests: one file per process, e.g.
+                --out "$CI_SLOT_REPORT_DIR/rspec-$TEST_ENV_NUMBER.xml"
+  minitest    gem minitest-reporters, in test_helper.rb:
+                reporters = [Minitest::Reporters::ProgressReporter.new]
+                if ENV["CI_SLOT_REPORT_DIR"]
+                  reporters << Minitest::Reporters::JUnitReporter.new(ENV["CI_SLOT_REPORT_DIR"], false)
+                end
+                Minitest::Reporters.use!(reporters)
+  Playwright  reporter junit next to the usual one, in playwright.config:
+                reporter: process.env.CI_SLOT_REPORT_DIR
+                  ? [["list"], ["junit", { outputFile: `${process.env.CI_SLOT_REPORT_DIR}/playwright.xml` }]]
+                  : "list"
+  vitest      vitest run ${CI_SLOT_REPORT_DIR:+--reporter=default --reporter=junit \
+                --outputFile.junit="$CI_SLOT_REPORT_DIR/vitest.xml"}
+  bats        bats ${CI_SLOT_REPORT_DIR:+--report-formatter junit --output "$CI_SLOT_REPORT_DIR"} test/
+              (--formatter junit would replace the usual output)
+  XCTest      xcodebuild test ... | xcbeautify \
+                ${CI_SLOT_REPORT_DIR:+--report junit --report-path "$CI_SLOT_REPORT_DIR" --junit-report-filename xctest.xml}
+              or convert the .xcresult afterwards (xcresultparser -o junit,
+              trainer) into "$CI_SLOT_REPORT_DIR/xctest.xml"
+  Gradle      native: copy build/test-results/<task>/*.xml into
+              "$CI_SLOT_REPORT_DIR" after the test task, even when it failed
+
+Several steps of one run may write there: give each file its own name.
+EOF
+}
+
 die_usage() {
   echo -e "${RED}[ERROR]${NC} $*" >&2
   exit 2
 }
 
 cpu_count() {
-  if command -v sysctl > /dev/null 2>&1 && sysctl -n hw.ncpu > /dev/null 2>&1; then
-    sysctl -n hw.ncpu
-  else
-    getconf _NPROCESSORS_ONLN
-  fi
+  [[ -z "${CORES:-}" ]] || { echo "$CORES"; return; }
+  local cores=""
+  cores="$(sysctl -n hw.ncpu 2> /dev/null || true)"
+  [[ "$cores" =~ ^[0-9]+$ ]] || cores="$(getconf _NPROCESSORS_ONLN)"
+  echo "$cores"
 }
 
 capacity() {
@@ -163,11 +231,15 @@ max_load() {
 }
 
 load_1min() {
+  local load=""
   if [[ -r /proc/loadavg ]]; then
-    cut -d' ' -f1 /proc/loadavg
+    read -r load _ < /proc/loadavg
   else
-    sysctl -n vm.loadavg | tr -d '{}' | awk '{print $1}'
+    load="$(sysctl -n vm.loadavg)"
+    load="${load//[\{\}]/}"
+    read -r load _ <<< "$load"
   fi
+  echo "$load"
 }
 
 machine_saturated() {
@@ -406,6 +478,7 @@ write_entry() {
 }
 
 TICKET=""
+REPORT_DIR=""
 HOLDING=false
 WATCHDOG=""
 TIMED_OUT_MARKER=""
@@ -499,6 +572,7 @@ run_supervised() {
 
 finish() {
   stop_watchdog
+  drop_report_dir
   [[ -z "$TIMED_OUT_MARKER" ]] || rm -f "$TIMED_OUT_MARKER"
   leave
 }
@@ -527,19 +601,11 @@ read_children_cpu_millis() {
 }
 
 observed_key() {
-  local common worktree worktree_name project step="$NAME"
-  common="$(git rev-parse --path-format=absolute --git-common-dir 2> /dev/null || true)"
-  worktree="$(git rev-parse --show-toplevel 2> /dev/null || true)"
-  if [[ -n "$common" && -n "$worktree" ]]; then
-    project="${common%/.git}"
-    worktree_name="${worktree##*/}"
-    [[ "$worktree" == "$project" ]] || step="${step//"$worktree_name"/}"
-  else
-    project="$PWD"
-  fi
+  local step="$NAME"
+  [[ -z "$GIT_TOPLEVEL" || "$GIT_TOPLEVEL" == "$PROJECT_PATH" ]] || step="${step//"$WORKTREE"/}"
   step="$(printf '%s' "$step" | tr -s ' ')"
-  OBSERVED_LABEL="${project##*/}: $step"
-  OBSERVED_FILE="$OBSERVED_DIR/$(printf '%s|%s|%s' "$project" "$step" "$DECLARED_WEIGHT" | cksum | cut -d' ' -f1)"
+  OBSERVED_LABEL="$PROJECT: $step"
+  OBSERVED_FILE="$OBSERVED_DIR/$(printf '%s|%s|%s' "$PROJECT_PATH" "$step" "$DECLARED_WEIGHT" | cksum | cut -d' ' -f1)"
 }
 
 read_observed() {
@@ -596,12 +662,169 @@ json_string() {
   printf '"%s"' "$value"
 }
 
+json_number() {
+  if [[ "$1" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    printf '%s' "$1"
+  else
+    printf 'null'
+  fi
+}
+
+locate_worktree() {
+  GIT_COMMON=""
+  GIT_TOPLEVEL=""
+  { read -r GIT_COMMON && read -r GIT_TOPLEVEL; } < <(git rev-parse --path-format=absolute --git-common-dir --show-toplevel 2> /dev/null) || true
+  if [[ -n "$GIT_COMMON" && -n "$GIT_TOPLEVEL" ]]; then
+    PROJECT_PATH="${GIT_COMMON%/.git}"
+    PROJECT="${PROJECT_PATH##*/}"
+    WORKTREE="${GIT_TOPLEVEL##*/}"
+  else
+    PROJECT_PATH="$PWD"
+    PROJECT="${PWD##*/}"
+    WORKTREE=""
+  fi
+}
+
+step_of_name() {
+  local -a words
+  read -ra words <<< "$NAME"
+  STEP="$NAME"
+  while ((${#words[@]} > 1)); do
+    case "${words[0]}" in
+      "$PROJECT" | "$PROJECT"/* | "$WORKTREE") ;;
+      */*) [[ -n "$WORKTREE" && "${words[0]}" == */"$WORKTREE" ]] || break ;;
+      *) break ;;
+    esac
+    words=("${words[@]:1}")
+  done
+  STEP="${words[*]}"
+}
+
+read_git_state() {
+  COMMIT=""
+  DIRTY=""
+  [[ -n "$GIT_TOPLEVEL" ]] || return 0
+  local line seen_end=false dirty=false
+  while IFS= read -r line; do
+    case "$line" in
+      "# branch.oid "*) COMMIT="${line#\# branch.oid }" ;;
+      "# end") seen_end=true ;;
+      "#"*) ;;
+      "") ;;
+      *) dirty=true ;;
+    esac
+  done < <(git --no-optional-locks status --porcelain=v2 --branch 2> /dev/null && echo "# end")
+  [[ "$seen_end" == true && "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { COMMIT=""; return 0; }
+  DIRTY="$dirty"
+}
+
+CONTEXT_WAIT_POLLS=200
+
+context_line() {
+  read_git_state
+  printf '%s %s %s\n' "$(load_1min 2> /dev/null || true)" "${COMMIT:--}" "${DIRTY:--}"
+}
+
+start_reading_context() {
+  CONTEXT_FILE="$REPORTS_DIR/context.$RUN_ID"
+  rm -f "$CONTEXT_FILE"
+  ( (
+    trap - EXIT INT TERM
+    context_line > "$CONTEXT_FILE.tmp" && mv "$CONTEXT_FILE.tmp" "$CONTEXT_FILE"
+  ) < /dev/null > /dev/null 2>&1 & )
+}
+
+finish_reading_context() {
+  LOAD_AT_START=""
+  COMMIT=""
+  DIRTY=""
+  local polls=0 load commit dirty
+  until [[ -e "$CONTEXT_FILE" ]] || ((polls >= CONTEXT_WAIT_POLLS)); do
+    sleep 0.05
+    polls=$((polls + 1))
+  done
+  read -r load commit dirty < "$CONTEXT_FILE" 2> /dev/null || true
+  rm -f "$CONTEXT_FILE" "$CONTEXT_FILE.tmp"
+  LOAD_AT_START="$load"
+  [[ "$commit" == - ]] || COMMIT="$commit"
+  [[ "$dirty" == - ]] || DIRTY="$dirty"
+}
+
+history_line() {
+  local status="$1" wall_millis="$2" cpu_millis="$3" line
+  printf -v line '{"name":%s,"cwd":%s,"weight":%s,"priority":%s,"queued_at":%s,"started_at":%s,"ended_at":%s,"status":%s' \
+    "$(json_string "$NAME")" "$(json_string "$PWD")" "$WEIGHT" "$(json_string "$PRIORITY")" "$QUEUED_AT" "$ACQUIRED_AT" "$(date +%s)" "$status"
+  printf -v line '%s,"project":%s,"worktree":%s,"step":%s' "$line" \
+    "$(json_string "$PROJECT")" "$(json_string "$WORKTREE")" "$(json_string "$STEP")"
+  [[ -z "$COMMIT" ]] || printf -v line '%s,"commit":%s' "$line" "$(json_string "$COMMIT")"
+  [[ -z "$DIRTY" ]] || printf -v line '%s,"dirty":%s' "$line" "$DIRTY"
+  [[ -z "$INPUTS_HASH" ]] || printf -v line '%s,"inputs_hash":%s' "$line" "$(json_string "$INPUTS_HASH")"
+  printf '%s,"declared_weight":%s,"cores":%s,"load_at_start":%s,"wall_ms":%s,"cpu_ms":%s}' "$line" \
+    "$DECLARED_WEIGHT" "$(cpu_count)" "$(json_number "$LOAD_AT_START")" "$wall_millis" "$cpu_millis"
+}
+
+history_file() {
+  echo "$STATE_DIR/history-$(date -u +%Y-%m).jsonl"
+}
+
+append_history() {
+  printf '%s\n' "$1" >> "$2" 2> /dev/null || true
+}
+
+report_reader() {
+  local ruby=/usr/bin/ruby
+  [[ -x "$ruby" ]] || ruby="$(command -v ruby || true)"
+  [[ -n "$ruby" && -x "$SCRIPT_DIR/ci-slot-report" ]] || return 1
+  echo "$ruby"
+}
+
+has_reports() {
+  [[ -n "$REPORT_DIR" && -d "$REPORT_DIR" ]] || return 1
+  [[ -n "$(find "$REPORT_DIR" -type f -name '*.xml' -print 2> /dev/null | head -n 1)" ]]
+}
+
+merge_reports_in_background() {
+  local line="$1" file="$2" dir="$3" ruby="$4"
+  (
+    trap - EXIT INT TERM
+    merged="$(cd / && env -i HOME="$HOME" PATH=/usr/bin:/bin LANG=en_US.UTF-8 \
+      "$ruby" "$SCRIPT_DIR/ci-slot-report" --merge "$dir" <<< "$line" 2> /dev/null)" || merged=""
+    [[ "$merged" == "{"*"}" ]] || merged="$line"
+    append_history "$merged" "$file"
+    rm -rf "$dir"
+  ) < /dev/null > /dev/null 2>&1 &
+}
+
 record_history() {
-  local status="$1"
+  local line file ruby
   mkdir -p "$STATE_DIR"
-  printf '{"name":%s,"cwd":%s,"weight":%s,"priority":%s,"queued_at":%s,"started_at":%s,"ended_at":%s,"status":%s}\n' \
-    "$(json_string "$NAME")" "$(json_string "$PWD")" "$WEIGHT" "$(json_string "$PRIORITY")" "$QUEUED_AT" "$ACQUIRED_AT" "$(date +%s)" "$status" \
-    >> "$STATE_DIR/history.jsonl" || true
+  line="$(history_line "$@")"
+  file="$(history_file)"
+  if has_reports && ruby="$(report_reader)"; then
+    merge_reports_in_background "$line" "$file" "$REPORT_DIR" "$ruby"
+    REPORT_DIR=""
+    return 0
+  fi
+  append_history "$line" "$file"
+  drop_report_dir
+  sweep_old_report_dirs
+}
+
+open_report_dir() {
+  RUN_ID="$$.$RANDOM$RANDOM"
+  REPORT_DIR="$REPORTS_DIR/run.$RUN_ID"
+  [[ ! -e "$REPORT_DIR" ]] || rm -rf "$REPORT_DIR"
+  mkdir -p "$REPORT_DIR"
+}
+
+sweep_old_report_dirs() {
+  find "$REPORTS_DIR" -mindepth 1 -maxdepth 1 -mmin "+$REPORT_MAX_AGE_MINUTES" -exec rm -rf {} + 2> /dev/null || true
+}
+
+drop_report_dir() {
+  [[ -n "$REPORT_DIR" ]] || return 0
+  rm -rf "$REPORT_DIR"
+  REPORT_DIR=""
 }
 
 leave() {
@@ -663,6 +886,8 @@ run_command() {
   NAME=""
   WAIT_FILE=""
   LEARN=true
+  STEP=""
+  INPUTS_HASH=""
   TIMEOUT="${CI_SLOT_TIMEOUT:-$DEFAULT_TIMEOUT}"
   PRIORITY="${CI_SLOT_PRIORITY:-normal}"
   local explicit_timeout=false
@@ -673,6 +898,8 @@ run_command() {
       -p | --priority) [[ $# -ge 2 ]] || die_usage "$1 needs a value"; PRIORITY="$2"; shift 2 ;;
       --wait-file) [[ $# -ge 2 ]] || die_usage "$1 needs a value"; WAIT_FILE="$2"; shift 2 ;;
       --declared) LEARN=false; shift ;;
+      --step) [[ $# -ge 2 ]] || die_usage "$1 needs a value"; STEP="$2"; shift 2 ;;
+      --inputs-hash) [[ $# -ge 2 ]] || die_usage "$1 needs a value"; INPUTS_HASH="$2"; shift 2 ;;
       -t | --timeout) [[ $# -ge 2 ]] || die_usage "$1 needs a value"; TIMEOUT="$2"; explicit_timeout=true; shift 2 ;;
       -h | --help) usage; exit 0 ;;
       --) shift; break ;;
@@ -698,9 +925,12 @@ run_command() {
     exit "$status"
   fi
 
+  CORES="$(cpu_count)"
   CAPACITY="$(capacity)"
   ((WEIGHT <= CAPACITY)) || WEIGHT="$CAPACITY"
   DECLARED_WEIGHT="$WEIGHT"
+  locate_worktree
+  [[ -n "$STEP" ]] || step_of_name
   if [[ "$LEARN" == true ]]; then
     observed_key
     WEIGHT="$(observed_weight)"
@@ -710,16 +940,22 @@ run_command() {
   trap 'exit 130' INT
   trap 'exit 143' TERM
   wait_for_room
+  open_report_dir
+  start_reading_context
 
-  local status=0 started_millis ended_millis cpu_before
+  local status=0 started_millis ended_millis cpu_before wall_millis cpu_millis
   read_children_cpu_millis
   cpu_before="$CHILDREN_CPU_MILLIS"
   started_millis="$(now_millis)"
-  CI_SLOT_HELD=1 CI_SLOT_WEIGHT="$DECLARED_WEIGHT" run_supervised "$@" || status=$?
+  CI_SLOT_HELD=1 CI_SLOT_WEIGHT="$DECLARED_WEIGHT" CI_SLOT_REPORT_DIR="$REPORT_DIR" run_supervised "$@" || status=$?
   ended_millis="$(now_millis)"
   read_children_cpu_millis
-  record_history "$status"
-  [[ "$status" != 0 || "$LEARN" != true ]] || record_observation "$((ended_millis - started_millis))" "$((CHILDREN_CPU_MILLIS - cpu_before))"
+  wall_millis=$((ended_millis - started_millis))
+  cpu_millis=$((CHILDREN_CPU_MILLIS - cpu_before))
+  leave
+  finish_reading_context
+  record_history "$status" "$wall_millis" "$cpu_millis"
+  [[ "$status" != 0 || "$LEARN" != true ]] || record_observation "$wall_millis" "$cpu_millis"
   exit "$status"
 }
 
@@ -824,8 +1060,17 @@ status_command() {
   printf '%s' "$LISTED_LINES"
 }
 
+help_command() {
+  case "${1:-}" in
+    report) report_help ;;
+    "") usage ;;
+    *) die_usage "Unknown help topic: $1 (try: report)" ;;
+  esac
+}
+
 case "${1:-}" in
   run) shift; run_command "$@" ;;
+  help) shift; help_command "$@" ;;
   status) shift; status_command "$@" ;;
   capacity) capacity ;;
   -h | --help) usage ;;

@@ -1,0 +1,152 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require 'json'
+require 'digest'
+require 'rexml/document'
+require 'rexml/streamlistener'
+require 'timeout'
+
+USAGE = <<~TEXT
+  Usage: ci-slot-report [--merge] DIR
+
+  Read the JUnit XML reports a step wrote in DIR (every *.xml, at any
+  depth) and print what ci-slot records of them as one JSON object:
+
+    reports          report files read
+    tests            <testcase> elements
+    failures         testcases with a <failure> or an <error>
+    skipped          testcases with a <skipped>
+    failed_tests     "classname name" of the failed ones (first 50)
+    failed_truncated true when there were more
+    tests_digest     digest of every testcase identity, so two runs that
+                     ran the same tests can be compared
+
+  An unreadable report is skipped and counted in unreadable_reports;
+  without any readable report the object is empty. Reading stops after
+  60 seconds: the object then holds only report_timeout.
+
+  --merge reads a JSON line on stdin and prints it with these fields
+  added: how ci-slot completes its history line in the background.
+
+  Used by ci-slot; see ci-slot --help for the contract.
+
+  Options:
+    --merge       Merge into the JSON line read on stdin
+    -h, --help    Show this help message
+TEXT
+
+MAX_FAILED = 50
+MAX_NAME = 300
+MAX_REPORT_BYTES = 50 * 1024 * 1024
+READ_SECONDS = 60
+
+class ReadTimeout < Exception; end
+
+class JunitListener
+  include REXML::StreamListener
+
+  attr_reader :tests, :failed, :skipped
+
+  def initialize
+    @tests = []
+    @failed = []
+    @skipped = 0
+    @current = nil
+  end
+
+  def tag_start(name, attributes)
+    case name
+    when 'testcase'
+      @current = { id: identity(attributes), failed: false, skipped: false }
+    when 'failure', 'error'
+      @current[:failed] = true if @current
+    when 'skipped'
+      @current[:skipped] = true if @current
+    end
+  end
+
+  def tag_end(name)
+    return unless name == 'testcase' && @current
+
+    @tests << @current[:id]
+    if @current[:failed]
+      @failed << @current[:id]
+    elsif @current[:skipped]
+      @skipped += 1
+    end
+    @current = nil
+  end
+
+  private
+
+  def identity(attributes)
+    [attributes['classname'], attributes['name']].compact.reject(&:empty?).join(' ')[0, MAX_NAME]
+  end
+end
+
+def read_report(path)
+  raise 'too large' if File.size(path) > MAX_REPORT_BYTES
+
+  listener = JunitListener.new
+  File.open(path) { |file| REXML::Parsers::StreamParser.new(file, listener).parse }
+  raise 'no testcase' if listener.tests.empty?
+
+  listener
+end
+
+def summary(dir)
+  files = Dir.glob(File.join(dir, '**', '*.xml')).sort
+  readable = []
+  unreadable = 0
+  files.each do |path|
+    readable << read_report(path)
+  rescue StandardError
+    unreadable += 1
+  end
+  result = {}
+  result['unreadable_reports'] = unreadable if unreadable.positive?
+  return result if readable.empty?
+
+  tests = readable.flat_map(&:tests)
+  failed = readable.flat_map(&:failed).uniq
+  result.merge(
+    'reports' => readable.size,
+    'tests' => tests.size,
+    'failures' => readable.sum { |listener| listener.failed.size },
+    'skipped' => readable.sum(&:skipped),
+    'failed_tests' => failed.first(MAX_FAILED),
+    'failed_truncated' => failed.size > MAX_FAILED,
+    'tests_digest' => Digest::SHA256.hexdigest(tests.sort.join("\n"))[0, 16]
+  )
+end
+
+merge = false
+arguments = ARGV.dup
+until arguments.empty? || !arguments.first.start_with?('-')
+  case arguments.shift
+  when '--merge' then merge = true
+  when '-h', '--help'
+    puts USAGE
+    exit 0
+  else
+    warn USAGE
+    exit 2
+  end
+end
+dir = arguments.shift
+unless dir && arguments.empty?
+  warn USAGE
+  exit 2
+end
+
+fields = begin
+  Timeout.timeout(READ_SECONDS, ReadTimeout) { File.directory?(dir) ? summary(dir) : {} }
+rescue ReadTimeout
+  { 'report_timeout' => true }
+end
+if merge
+  puts JSON.generate(JSON.parse($stdin.read).merge(fields))
+else
+  puts JSON.generate(fields)
+end

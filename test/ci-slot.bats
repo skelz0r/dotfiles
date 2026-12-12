@@ -86,6 +86,19 @@ queued() {
   done
 }
 
+history() {
+  cat "$CI_SLOT_STATE_DIR"/history-*.jsonl 2> /dev/null
+}
+
+history_shows() {
+  local tries=0
+  until history | grep -q "$1"; do
+    tries=$((tries + 1))
+    [[ "$tries" -lt 100 ]] || { echo "history never showed $1:"; history; return 1; }
+    sleep 0.05
+  done
+}
+
 stays_absent() {
   sleep 1
   [[ ! -e "$1" ]]
@@ -223,7 +236,7 @@ hold_as() {
 
 @test "the history records the class each step asked for" {
   "$SLOT" run --priority bulk -- true
-  grep -q '"priority":"bulk"' "$CI_SLOT_STATE_DIR/history.jsonl"
+  history | grep -q '"priority":"bulk"'
 }
 
 @test "a step heavier than the whole capacity runs alone instead of waiting forever" {
@@ -357,14 +370,14 @@ busy() {
 }
 
 last_admitted_weight() {
-  tail -n 1 "$CI_SLOT_STATE_DIR/history.jsonl" | sed 's/.*"weight":\([0-9]*\).*/\1/'
+  history | tail -n 1 | sed 's/.*"weight":\([0-9]*\).*/\1/'
 }
 
 busy_until_admitted_by_use() {
   local runs=0
   until busy && [[ "$(last_admitted_weight)" -lt 10 ]]; do
     runs=$((runs + 1))
-    [[ "$runs" -lt 12 ]] || { echo "never admitted below 10 after $runs runs:"; cat "$CI_SLOT_STATE_DIR/history.jsonl"; return 1; }
+    [[ "$runs" -lt 12 ]] || { echo "never admitted below 10 after $runs runs:"; history; return 1; }
   done
 }
 
@@ -480,4 +493,92 @@ hold_light() {
 @test "a timeout that is not a duration is a usage error" {
   run "$SLOT" run -t soon -- true
   [ "$status" -eq 2 ]
+}
+
+junit() {
+  cat << 'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="login" tests="3">
+    <testcase classname="Login" name="signs in"/>
+    <testcase classname="Login" name="refuses a wrong password"><failure message="expected 401">got 200</failure></testcase>
+    <testcase classname="Login" name="remembers the device"><skipped/></testcase>
+  </testsuite>
+</testsuites>
+EOF
+}
+
+@test "a step gets an empty report directory of its own, removed once it ends" {
+  "$SLOT" run -n first -- bash -c "ls -A \"\$CI_SLOT_REPORT_DIR\" > $WORK/listing; echo \"\$CI_SLOT_REPORT_DIR\" > $WORK/first"
+  "$SLOT" run -n second -- bash -c "echo \"\$CI_SLOT_REPORT_DIR\" > $WORK/second"
+  [ -n "$(cat "$WORK/first")" ]
+  [ ! -s "$WORK/listing" ]
+  [ "$(cat "$WORK/first")" != "$(cat "$WORK/second")" ]
+  [ ! -e "$(cat "$WORK/first")" ]
+}
+
+@test "the tests, failures and failed tests of a JUnit report reach the history, the exit status untouched" {
+  junit > "$WORK/report.xml"
+  run "$SLOT" run -n unit -- bash -c "cp $WORK/report.xml \"\$CI_SLOT_REPORT_DIR/unit.xml\"; echo \"\$CI_SLOT_REPORT_DIR\" > $WORK/dir; exit 1"
+  [ "$status" -eq 1 ]
+  history_shows '"tests":3'
+  history | grep -q '"status":1'
+  history | grep -q '"failures":1'
+  history | grep -q '"skipped":1'
+  history | grep -q '"failed_tests":\["Login refuses a wrong password"\]'
+  [ "$(history | wc -l)" -eq 1 ]
+  wait_for_gone "$(cat "$WORK/dir")"
+}
+
+wait_for_gone() {
+  local tries=0
+  while [[ -e "$1" ]]; do
+    tries=$((tries + 1))
+    [[ "$tries" -lt 100 ]] || { echo "still there: $1"; return 1; }
+    sleep 0.05
+  done
+}
+
+@test "an unreadable report is ignored: same exit status, one history line without counts" {
+  run "$SLOT" run -n broken -- bash -c "echo '<testsuite><testcase' > \"\$CI_SLOT_REPORT_DIR/broken.xml\"; echo \"\$CI_SLOT_REPORT_DIR\" > $WORK/dir"
+  [ "$status" -eq 0 ]
+  history_shows '"unreadable_reports":1'
+  [ "$(history | wc -l)" -eq 1 ]
+  ! history | grep -q '"tests"'
+  wait_for_gone "$(cat "$WORK/dir")"
+}
+
+@test "the reports of a run nested in another one count for the outer step" {
+  junit > "$WORK/report.xml"
+  run "$SLOT" run -n outer -- "$SLOT" run -n inner -- bash -c "cp $WORK/report.xml \"\$CI_SLOT_REPORT_DIR/inner.xml\""
+  [ "$status" -eq 0 ]
+  history_shows '"tests":3'
+  [ "$(history | wc -l)" -eq 1 ]
+  history | grep -q '"name":"outer"'
+}
+
+@test "the history separates project, worktree and step, with the commit and whether the worktree had changes" {
+  local project="$WORK/navette"
+  git init -q "$project"
+  git -C "$project" -c user.name=t -c user.email=t@t commit -q --allow-empty -m first
+  git -C "$project" worktree add -q "$project/worktrees/sec-key" 2> /dev/null
+  local commit
+  commit="$(git -C "$project" rev-parse HEAD)"
+  (cd "$project/worktrees/sec-key" && "$SLOT" run -n "navette/sec-key End to end" --inputs-hash abc123 -- true)
+  touch "$project/worktrees/sec-key/new_spec.rb"
+  (cd "$project/worktrees/sec-key" && "$SLOT" run -n "navette sec-key Server tests" -- true)
+  [ -s "$CI_SLOT_STATE_DIR/history-$(date -u +%Y-%m).jsonl" ]
+  history | head -n 1 | grep -q '"project":"navette","worktree":"sec-key","step":"End to end"'
+  history | head -n 1 | grep -q "\"commit\":\"$commit\",\"dirty\":false,\"inputs_hash\":\"abc123\""
+  history | tail -n 1 | grep -q '"step":"Server tests"'
+  history | tail -n 1 | grep -q '"dirty":true'
+  history | tail -n 1 | grep -q '"cpu_ms":[0-9]'
+}
+
+@test "help report gives the JUnit command of every supported tool" {
+  run "$SLOT" help report
+  [ "$status" -eq 0 ]
+  for tool in rspec minitest Playwright vitest bats XCTest Gradle; do
+    [[ "$output" == *"$tool"* ]]
+  done
 }

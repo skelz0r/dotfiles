@@ -26,8 +26,7 @@ module WorkflowMetrics
                   Dir[File.join(HOME, '.claude{,-*}', 'projects')].sort
   CODEX_DIR = ENV.fetch('WORKFLOW_METRICS_CODEX_DIR', File.join(HOME, '.codex', 'sessions'))
   STATE_DIR = ENV.fetch('WORKFLOW_METRICS_STATE_DIR', File.join(HOME, '.local', 'state', 'workflow-metrics'))
-  CI_SLOT_HISTORY = ENV.fetch('WORKFLOW_METRICS_CI_SLOT_HISTORY',
-                              File.join(HOME, '.local', 'state', 'ci-slot', 'history.jsonl'))
+  CI_SLOT_DIR = ENV.fetch('WORKFLOW_METRICS_CI_SLOT_DIR', File.join(HOME, '.local', 'state', 'ci-slot'))
   DOTFILES_DIR = ENV.fetch('DOTFILES_DIR', File.join(HOME, 'dotfiles'))
   CACHE_DIR = File.join(STATE_DIR, 'cache')
   HISTORY_FILE = File.join(STATE_DIR, 'topics.jsonl')
@@ -638,16 +637,28 @@ module WorkflowMetrics
     end
 
     def ci_slot_wait
-      return nil unless File.exist?(CI_SLOT_HISTORY)
+      rows = WorkflowMetrics.ci_slot_rows
+      return nil if rows.empty?
 
       start = started_at
       finish = ended_at || timeline.last['t']
-      File.foreach(CI_SLOT_HISTORY).sum do |line|
-        row = JSON.parse(line)
+      rows.sum do |row|
         inside = row['cwd'].to_s.start_with?(root) && row['queued_at'].to_f.between?(start, finish)
         inside ? row['started_at'].to_f - row['queued_at'].to_f : 0.0
+      end
+    end
+  end
+
+  def ci_slot_files
+    Dir[File.join(CI_SLOT_DIR, 'history.jsonl')] + Dir[File.join(CI_SLOT_DIR, 'history-*.jsonl')].sort
+  end
+
+  def ci_slot_rows
+    @ci_slot_rows ||= ci_slot_files.flat_map do |path|
+      File.foreach(path).filter_map do |line|
+        JSON.parse(line)
       rescue JSON::ParserError
-        0.0
+        nil
       end
     end
   end
@@ -1493,6 +1504,9 @@ USAGE = <<~TEXT
 
   Environment:
     WORKFLOW_METRICS_STATE_DIR  Cache and history (default: ~/.local/state/workflow-metrics)
+    WORKFLOW_METRICS_CI_SLOT_DIR
+                                ci-slot history, every history*.jsonl
+                                (default: ~/.local/state/ci-slot)
     DOTFILES_DIR                Repository read by compare (default: ~/dotfiles)
 TEXT
 
