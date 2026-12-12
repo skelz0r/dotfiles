@@ -13,8 +13,7 @@
     "frontend-design@claude-plugins-official": true,
     "swift-lsp@claude-plugins-official": true,
     "dsfr-skill@dsfr-skill": true,
-    "agent-browser@vercel-labs": true,
-    "marketing-skills@marketingskills": true
+    "agent-browser@vercel-labs": true
   },
   "extraKnownMarketplaces": {
     "dsfr-skill": {
