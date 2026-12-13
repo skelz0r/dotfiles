@@ -382,7 +382,7 @@ changes.
 
 ```yaml
 tickets:
-  tracker: github            # github, linear or none (default)
+  tracker: github            # github, linear, notion or none (default)
   mode: create               # create, or propose: print the ticket, create nothing
   verdicts: [pre-existing]   # default; deferred and disproportionate allowed
   kinds: [bug, perf, test]   # optional filter; leave security out on a public repository
@@ -392,7 +392,20 @@ tickets:
   repo: owner/name           # github, default: the pull request's repository
   team: API                  # linear, required
   project: Robustesse        # linear, optional
-  workspace: pole-api        # linear, optional
+  workspace: pole-api        # linear, optional; notion: workspace name, checked against ntn
+```
+
+`tracker: notion` files cards through the `ntn` CLI (local_events keeps its roadmap there, no
+GitHub issue). `labels`, `assignee`, `repo`, `team` and `project` are refused with it: they are
+Notion properties, typed from the data source's schema, the title property found by itself.
+
+```yaml
+tickets:
+  tracker: notion
+  data_source: a29959e5-…    # required, `ntn datasources resolve <database id>`
+  workspace: Morris          # refused when ntn is logged in elsewhere
+  properties: {Statut: Backlog, Type: [Dev]}   # people take user ids or me, in the local file
+  closed: {Statut: [Done]}   # a card holding one of these is not reused
 ```
 
 - `publish` files each retained finding without ticket: it reuses an open ticket with the same

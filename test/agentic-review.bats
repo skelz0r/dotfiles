@@ -622,3 +622,79 @@ versioned_tickets() {
   assert_contains "$(ticket_calls)" "--assignee @me"
   assert_equal "$(git -C "$REPO" status --porcelain)" ""
 }
+
+stub_ntn() {
+  stub ntn 'case "$*" in
+  "whoami --json") echo "{\"bot\":{\"workspace_name\":\"Morris\",\"owner\":{\"user\":{\"id\":\"user-me\"}}}}" ;;
+  "api /v1/data_sources/"*) echo "{\"properties\":{\"Projet\":{\"type\":\"title\"},\"Statut\":{\"type\":\"select\"},\"Type\":{\"type\":\"multi_select\"},\"Owner\":{\"type\":\"people\"}}}" ;;
+  "datasources query"*) printf "{\"results\":%s}" "${MOCK_PAGES:-[]}" ;;
+  "api /v1/pages -X POST -d "*) printf "%s" "${*:6}" > "$STUB_DIR/page.json"; echo "{\"url\":\"https://app.notion.com/p/b-txt-counts-from-one-77\"}" ;;
+esac'
+}
+
+notion_tickets() {
+  printf 'tickets:\n  tracker: notion\n  data_source: ds-1\n  workspace: Morris\n%s' "${1:-}" > .agentic-review.yml
+  git add .agentic-review.yml && git commit -qm "Enable Notion tickets"
+}
+
+@test "a Notion data source gets a card for a pre-existing finding, with its properties, and the gate accepts it" {
+  stub_ntn
+  notion_tickets '  properties:
+    Statut: Backlog
+    Type: [Dev]
+  closed:
+    Statut: [Done]
+'
+  printf 'tickets:\n  properties:\n    Owner: me\n' > .agentic-review.local.yml
+  leave_pre_existing
+
+  run agentic_review publish
+  assert_equal "$status" 0
+  assert_contains "$output" "f1: ticket created: https://app.notion.com/p/b-txt-counts-from-one-77"
+  assert_contains "$(stub_calls ntn)" '{"property": "Statut", "select": {"does_not_equal": "Done"}}'
+  page="$(cat "$STUB_DIR/page.json")"
+  assert_contains "$page" '"data_source_id": "ds-1"'
+  assert_contains "$page" '"Statut": {"select": {"name": "Backlog"}}'
+  assert_contains "$page" '"Type": {"multi_select": [{"name": "Dev"}]}'
+  assert_contains "$page" '"Owner": {"people": [{"id": "user-me"}]}'
+  assert_contains "$page" '"Projet": {"title": [{"type": "text", "text": {"content": "b.txt counts from one"}}]}'
+  assert_contains "$page" '"url": "https://github.com/acme/app/pull/12"'
+  assert_not_contains "$page" "agentic-review-ticket"
+
+  run agentic_review gate
+  assert_not_contains "$output" "without a ticket"
+}
+
+@test "an open Notion card with the same title is reused, not duplicated" {
+  stub_ntn
+  notion_tickets
+  export MOCK_PAGES='[{"url":"https://app.notion.com/p/40","properties":{"Projet":{"title":[{"plain_text":"B.txt counts"},{"plain_text":" from one"}]}}}]'
+  leave_pre_existing
+
+  run agentic_review publish
+  assert_equal "$status" 0
+  assert_contains "$output" "f1: open ticket already there, recorded: https://app.notion.com/p/40"
+  assert_equal "$(stub_calls ntn | grep "/v1/pages" || true)" ""
+}
+
+@test "ntn logged in to another Notion workspace files nothing" {
+  stub_ntn
+  notion_tickets '  workspace: Nina
+'
+  leave_pre_existing
+
+  run agentic_review publish
+  assert_equal "$status" 2
+  assert_contains "$output" "not Nina"
+  assert_equal "$(stub_calls ntn | grep "/v1/pages" || true)" ""
+}
+
+@test "GitHub and Linear keys are refused with tracker notion" {
+  notion_tickets '  assignee: me
+'
+  leave_pre_existing
+
+  run agentic_review publish
+  assert_equal "$status" 2
+  assert_contains "$output" "tickets.assignee do not apply to tracker notion"
+}
