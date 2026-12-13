@@ -32,6 +32,9 @@ Focus, in order of importance:
 5. Alignment: does the diff do what the description and the issue above say, and only that? Report
    behaviour the diff changes or assumes without either saying so, and changes unrelated to the
    topic (drive-bys).
+   <WHEN THE REPOSITORY MERGES BY LABEL> The pull request is labelled <LABELS>, which lets it merge
+   without human review. Check the diff is what the label says: a `refactor` that changes
+   behaviour, a `bug` or `documentation` that adds a feature, a `dependencies` that changes code.
 6. Error detection: if this breaks in production, does anyone see it before users report it? Report
    errors swallowed, a rescue or fallback that turns a failure into a plausible result, and a
    critical flow touched by the diff that logs nothing, reports nothing to Sentry and raises no
@@ -86,6 +89,13 @@ description and the linked issue, comments with decisions included. Without them
 has nothing to compare the diff with; with no description nor issue yet, write the intent in two
 lines and say it comes from you. Triage an undocumented behaviour change as `product` (a human
 arbitrates it) and a drive-by as `design`.
+
+**Label.** A repository whose merge script lets some labels (`bug`, `refactor`, `documentation`,
+`tooling`, `dependencies`) merge without human review, as its CLAUDE.md or a config such as
+`config/merge-protected-paths.yml` says, trusts the label to say what the diff is. Paste the pull
+request's labels (`gh pr view --json labels`) and keep the label sentence of item 5. Triage a label
+that does not match the diff as `product`, never fixed by relabelling it yourself: `gate` refuses a
+`product` finding, so a human decides.
 
 **Error detection.** The other half of the cost of a defect: a bug that raises and pages someone is
 cheap, the same bug behind a `rescue => e; nil` ships silently for weeks. Name the critical flow

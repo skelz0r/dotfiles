@@ -116,6 +116,11 @@ inside the other inherits its variable, so herdr is checked first):
    - the expected outcome: atomic commits, PR against the base branch,
      or direct push for internal tooling as the global CLAUDE.md
      allows — unless the user asked for something else;
+   - when the project's CLAUDE.md labels pull requests by kind (`bug`,
+     `refactor`, `documentation`, `tooling`, `dependencies`,
+     `enhancement`…), the label the PR opens with, chosen from the
+     topic, and how that CLAUDE.md says to set it: a merge script may
+     refuse to merge an unlabelled PR without human review;
    - the inbox item of the topic (step 5): its key, type and title, and
      the instruction to load the `navette-inbox` skill, then, as the
      very first step, repost that key from the new session with the
