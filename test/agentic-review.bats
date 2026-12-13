@@ -698,3 +698,15 @@ notion_tickets() {
   assert_equal "$status" 2
   assert_contains "$output" "tickets.assignee do not apply to tracker notion"
 }
+
+@test "a Notion card keeps a finding title holding a link verbatim, so the next review finds it again" {
+  stub_ntn
+  notion_tickets
+  agentic_review start --reviewer Codex --effort xhigh --scope "whole branch" > /dev/null
+  agentic_review finding --kind bug --severity P2 --title "Broken [event](https://example.org/e) link" \
+    --left "already on main" --verdict pre-existing --at b.txt:1 > /dev/null
+
+  run agentic_review publish
+  assert_equal "$status" 0
+  assert_contains "$(cat "$STUB_DIR/page.json")" '"Projet": {"title": [{"type": "text", "text": {"content": "Broken [event](https://example.org/e) link"}}]}'
+}

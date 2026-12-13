@@ -1092,7 +1092,7 @@ class Notion:
 
     def create_ticket(self, finding, body):
         properties = {name: self.property_value(name, value) for name, value in self.rules["properties"].items()}
-        properties[self.title_property] = {"title": rich_text(finding["title"])}
+        properties[self.title_property] = {"title": text_parts(finding["title"])}
         payload = {"parent": {"type": "data_source_id", "data_source_id": self.rules["data_source"]},
                    "properties": properties, "children": notion_blocks(body)}
         page = json.loads(self.ntn("api", "/v1/pages", "-X", "POST", "-d", json.dumps(payload)))
