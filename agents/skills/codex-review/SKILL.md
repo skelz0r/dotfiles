@@ -370,6 +370,43 @@ cleans up, so it never carries a merge `--option`:
 A pull request carrying the label that the repository's `REVIEW.md` lets merge without review
 keeps the merge button, without a review condition.
 
+#### Tickets for findings left unfixed
+
+A `pre-existing` finding is real but not this pull request's: without a ticket it is tracked
+nowhere (superdocu/app#2516 left six, two touching data, picked up by hand). Tickets are opt-in per
+repository, since some teams' ticket process is not ours to feed (datapass): `.agentic-review.yml`
+at the repository root, versioned, and `.agentic-review.local.yml`, never committed, merged over it
+key by key. The local one is looked up in the worktree, then in the main checkout; the script adds
+it to `.git/info/exclude` and refuses to run while git tracks it. Without either file nothing
+changes.
+
+```yaml
+tickets:
+  tracker: github            # github, linear or none (default)
+  mode: create               # create, or propose: print the ticket, create nothing
+  verdicts: [pre-existing]   # default; deferred and disproportionate allowed
+  kinds: [bug, perf, test]   # optional filter; leave security out on a public repository
+  severities: [P0, P1, P2]   # optional filter
+  labels: [tech-debt]
+  assignee: me               # resolved by gh or linear as @me, never written as a login
+  repo: owner/name           # github, default: the pull request's repository
+  team: API                  # linear, required
+  project: Robustesse        # linear, optional
+  workspace: pole-api        # linear, optional
+```
+
+- `publish` files each retained finding without ticket: it reuses an open ticket with the same
+  title (`gh issue list`, `linear issue query`), else creates one holding the finding, its
+  `file:line` (`--at`, so give it), the pull request and the verdict's reason, then records the URL
+  on the finding and shows it in the comment. `publish --dry-run` and `propose` mode print the
+  ticket and create nothing.
+- A ticket filed or found by hand is recorded with `finding --id f2 --ticket <url>`. The verdict
+  stays `pre-existing`: `deferred` would raise the merge risk of a defect the branch does not add.
+- `gate` refuses a retained finding without ticket, in `propose` mode too: file it, record it,
+  then gate again.
+- The ticket is public where the repository is: a security finding filed on a public repository
+  discloses it, keep `security` out of `kinds` there.
+
 #### Record the review in navette
 
 Once `publish` posted the comment, record the review on the work's inbox item: load the
@@ -404,7 +441,7 @@ When the project lets an agent merge without a human, `gate` is the check that d
 ```
 
 It exits 0 only when every finding is fixed or cleared as `wrong`, `pre-existing`, `deferred` or
-`disproportionate`;
+`disproportionate`, with its ticket when `.agentic-review.yml` retains it;
 none is security (fixed or not), `mitigated`, `product` or `intentional`, nor a P0 or P1 other than
 fixed with `--proof ran` or `reproduced` (a human arbitrates those); no
 rollback cost gap was recorded with `risk` (a one-way door); only

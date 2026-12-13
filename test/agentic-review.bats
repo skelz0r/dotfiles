@@ -20,8 +20,11 @@ setup() {
   "api --paginate"*) printf "%s" "$MOCK_COMMENTS" ;;
   "api -X PATCH"*) cat > "$STUB_DIR/comment.md"; echo "https://github.com/acme/app/pull/12#issuecomment-101" ;;
   "api repos/acme/app/issues/12/comments -F"*) cat > "$STUB_DIR/comment.md"; printf "101\thttps://github.com/acme/app/pull/12#issuecomment-101\n" ;;
+  "issue list"*) printf "%s" "${MOCK_ISSUES:-[]}" ;;
+  "issue create"*) cat > "$STUB_DIR/issue.md"; echo "https://github.com/acme/app/issues/77" ;;
   *) cat > /dev/null ;;
 esac'
+  stub linear 'echo "linear must not be reached from the tests" >&2; exit 1'
   REPO="$BATS_TEST_TMPDIR/repo"
   mkdir -p "$REPO"
   cd "$REPO"
@@ -505,4 +508,117 @@ esac'
   run agentic_review reviewer
   assert_equal "$status" 0
   assert_equal "$output" "acme/writers"
+}
+
+leave_pre_existing() {
+  agentic_review start --reviewer Codex --effort xhigh --scope "whole branch" > /dev/null
+  agentic_review finding --kind bug --severity P2 --title "b.txt counts from one" \
+    --left "already on main" --verdict pre-existing --at b.txt:1 > /dev/null
+}
+
+ticket_calls() {
+  stub_calls gh | grep "^issue " || true
+}
+
+versioned_tickets() {
+  printf 'tickets:\n  tracker: github\n%s' "${1:-}" > .agentic-review.yml
+  git add .agentic-review.yml && git commit -qm "Enable tickets"
+}
+
+@test "without a configuration file, a pre-existing finding files no ticket and the gate does not ask for one" {
+  leave_pre_existing
+
+  run agentic_review publish
+  assert_equal "$status" 0
+  assert_equal "$(ticket_calls)" ""
+
+  run agentic_review gate
+  assert_not_contains "$output" "without a ticket"
+}
+
+@test "the versioned configuration files a ticket for a pre-existing finding and the gate accepts it" {
+  versioned_tickets '  labels: [tech-debt]
+'
+  leave_pre_existing
+
+  run agentic_review gate
+  assert_contains "$output" "f1 bug P2 \"b.txt counts from one\": left as pre-existing without a ticket"
+
+  run agentic_review publish
+  assert_equal "$status" 0
+  assert_contains "$output" "f1: ticket created: https://github.com/acme/app/issues/77"
+  assert_contains "$(ticket_calls)" "issue create -R acme/app --title b.txt counts from one --body-file - --label tech-debt"
+  assert_not_contains "$(ticket_calls)" "--assignee"
+  assert_contains "$(cat "$STUB_DIR/issue.md")" "https://github.com/acme/app/pull/12"
+  assert_contains "$(cat "$STUB_DIR/issue.md")" "b.txt:1"
+  assert_contains "$(cat "$STUB_DIR/comment.md")" "Ticket: https://github.com/acme/app/issues/77"
+
+  run agentic_review gate
+  assert_not_contains "$output" "without a ticket"
+}
+
+@test "the local override assigns the ticket to me, and stays out of git" {
+  versioned_tickets
+  printf 'tickets:\n  assignee: me\n' > .agentic-review.local.yml
+  leave_pre_existing
+
+  run agentic_review publish
+  assert_equal "$status" 0
+  assert_contains "$(ticket_calls)" "--assignee @me"
+  assert_equal "$(git status --porcelain)" ""
+}
+
+@test "a local override committed by mistake is refused" {
+  versioned_tickets
+  printf 'tickets:\n  assignee: me\n' > .agentic-review.local.yml
+  git add -f .agentic-review.local.yml && git commit -qm "Commit the local rules"
+  leave_pre_existing
+
+  run agentic_review publish
+  assert_equal "$status" 2
+  assert_contains "$output" ".agentic-review.local.yml is tracked by git"
+  assert_equal "$(write_calls)" ""
+}
+
+@test "an open ticket with the same title is reused, not duplicated" {
+  versioned_tickets
+  export MOCK_ISSUES='[{"url":"https://github.com/acme/app/issues/40","title":"B.txt counts from one"}]'
+  leave_pre_existing
+
+  run agentic_review publish
+  assert_equal "$status" 0
+  assert_contains "$output" "f1: open ticket already there, recorded: https://github.com/acme/app/issues/40"
+  assert_equal "$(stub_calls gh | grep "issue create" || true)" ""
+}
+
+@test "in propose mode nothing is created and the gate waits for the ticket filed by hand" {
+  versioned_tickets '  mode: propose
+'
+  leave_pre_existing
+
+  run agentic_review publish
+  assert_equal "$status" 0
+  assert_contains "$output" "f1: ticket to file in acme/app"
+  assert_equal "$(stub_calls gh | grep "issue create" || true)" ""
+
+  run agentic_review gate
+  assert_contains "$output" "without a ticket"
+
+  agentic_review finding --id f1 --ticket https://github.com/acme/app/issues/41 > /dev/null
+  run agentic_review gate
+  assert_not_contains "$output" "without a ticket"
+}
+
+@test "the local override of the main checkout applies in its worktrees" {
+  versioned_tickets
+  printf 'tickets:\n  assignee: me\n' > .agentic-review.local.yml
+  git switch -q main
+  git worktree add -q "$BATS_TEST_TMPDIR/worktree" feature
+  cd "$BATS_TEST_TMPDIR/worktree"
+  leave_pre_existing
+
+  run agentic_review publish
+  assert_equal "$status" 0
+  assert_contains "$(ticket_calls)" "--assignee @me"
+  assert_equal "$(git -C "$REPO" status --porcelain)" ""
 }

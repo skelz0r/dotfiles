@@ -34,6 +34,15 @@ RISK_CATEGORIES = [("alignment", "Alignment"), ("impact", "Impact"), ("verificat
                    ("rollback_cost", "Rollback cost"), ("error_detection", "Error detection")]
 STATE_VERSION = 1
 DECISION_MAX_CHARS = 200
+CONFIG_FILE = ".agentic-review.yml"
+LOCAL_CONFIG_FILE = ".agentic-review.local.yml"
+TRACKERS = ["github", "linear", "none"]
+TICKET_MODES = ["create", "propose"]
+TICKET_VERDICTS = ["pre-existing", "deferred", "disproportionate"]
+TICKET_KEYS = ["tracker", "mode", "verdicts", "kinds", "severities", "labels", "assignee", "repo", "team",
+               "project", "workspace"]
+TICKET_MARKER = "<!-- agentic-review-ticket -->"
+LINEAR_OPEN_STATES = ["triage", "backlog", "unstarted", "started"]
 
 DESCRIPTION = """\
 Record the agentic review passes of the current branch and publish them
@@ -76,6 +85,29 @@ A pass started with --advisory (a UX review) is listed with its scope
 but reviews no code: it never covers the head, never counts as the
 first pass of the gate, and findings go to the last code pass unless
 --pass names it.
+
+Tickets for findings left unfixed are opt-in per repository, in
+.agentic-review.yml at its root, overridden key by key by
+.agentic-review.local.yml (never committed: refused when tracked;
+looked up in the worktree, then in the main checkout):
+
+  tickets:
+    tracker: github            # github, linear or none (default: none)
+    mode: create               # create, or propose: print, create nothing
+    verdicts: [pre-existing]   # verdicts filed (default: pre-existing)
+    kinds: [security, bug]     # optional filter on kinds
+    severities: [P0, P1, P2]   # optional filter on severities
+    labels: [tech-debt]
+    assignee: me               # me, or a login / Linear user
+    repo: owner/name           # github, default: the pull request's
+    team: API                  # linear, required
+    project: Robustesse        # linear, optional
+    workspace: pole-api        # linear, optional
+
+Without either file nothing changes. With them, `publish` files each
+retained finding without ticket, reusing an open ticket of the same
+title, and records its URL; `gate` refuses a retained finding without
+one. `finding --id f2 --ticket URL` records one filed by hand.
 """
 
 EPILOG = """\
@@ -85,6 +117,7 @@ examples:
   agentic-review finding --kind security --title "..." --left "own ticket" --verdict pre-existing
   agentic-review finding --id f2 --left "only stale keys: <script output>" --verdict wrong --proof ran
   agentic-review finding --id f5 --left "at most 1 extra login/hour, a few calls a day" --verdict disproportionate
+  agentic-review finding --id f2 --ticket https://github.com/acme/app/issues/77
   agentic-review known
   agentic-review runs 2
   agentic-review finding --run 2 --kind bug --title "..." --open
@@ -401,6 +434,10 @@ def apply_triage(finding, args):
         raise Failure("--proof goes with --fixed or --verdict wrong")
     if args.commit:
         finding["commit"] = commit_reference(args.commit)
+    if args.ticket is not None:
+        if not re.match(r"https?://\S+$", args.ticket):
+            raise Failure(f"--ticket takes the ticket's URL, got {args.ticket}")
+        finding["ticket"] = args.ticket
 
 
 def high_stakes(finding):
@@ -591,7 +628,8 @@ def left_decision(finding):
     verdict = finding.get("verdict")
     if finding.get("proof"):
         verdict = f"{verdict} ({finding['proof']})"
-    return f"{verdict}: {finding['reason']}" if verdict else finding["reason"]
+    text = f"{verdict}: {finding['reason']}" if verdict else finding["reason"]
+    return f"{text} Ticket: {finding['ticket']}" if finding.get("ticket") else text
 
 
 def kind_cell(finding):
@@ -772,6 +810,213 @@ def require_own_open_pull(pull, login):
         raise Failure(f"pull request #{pull['number']} is {pull['state'].lower()}: nothing posted")
 
 
+def yaml_file(path):
+    script = "puts JSON.dump(YAML.safe_load(File.read(ARGV[0])) || {})"
+    result = run(["ruby", "-ryaml", "-rjson", "-e", script, str(path)], check=False)
+    if result.returncode != 0:
+        detail = (result.stderr.strip().splitlines() or ["ruby failed"])[-1]
+        raise Failure(f"cannot read {path}: {detail}")
+    data = json.loads(result.stdout)
+    if not isinstance(data, dict):
+        raise Failure(f"{path} must hold a mapping, e.g. `tickets:`")
+    return data
+
+
+def deep_merge(base, override):
+    merged = dict(base)
+    for key, value in override.items():
+        if isinstance(merged.get(key), dict) and isinstance(value, dict):
+            merged[key] = deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def main_checkout(toplevel):
+    common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir").strip())
+    root = common.parent if common.name == ".git" else None
+    return root if root and root != toplevel else None
+
+
+def refuse_tracked_local_config(toplevel):
+    tracked = run(["git", "-C", str(toplevel), "ls-files", "--error-unmatch", LOCAL_CONFIG_FILE], check=False)
+    if tracked.returncode == 0:
+        raise Failure(f"{LOCAL_CONFIG_FILE} is tracked by git: it holds personal rules and must stay local. "
+                      f"Run `git rm --cached {LOCAL_CONFIG_FILE}` and commit")
+
+
+def exclude_local_config(root):
+    if run(["git", "-C", str(root), "check-ignore", "-q", LOCAL_CONFIG_FILE], check=False).returncode == 0:
+        return
+    exclude = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir").strip()) / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    with exclude.open("a") as file:
+        file.write(f"{LOCAL_CONFIG_FILE}\n")
+    print(f"{LOCAL_CONFIG_FILE} added to {exclude}, so it is never committed", file=sys.stderr)
+
+
+def load_config():
+    toplevel = Path(git("rev-parse", "--show-toplevel").strip())
+    refuse_tracked_local_config(toplevel)
+    config = {}
+    if (toplevel / CONFIG_FILE).exists():
+        config = yaml_file(toplevel / CONFIG_FILE)
+    local = next((root / LOCAL_CONFIG_FILE for root in (toplevel, main_checkout(toplevel))
+                  if root and (root / LOCAL_CONFIG_FILE).exists()), None)
+    if local:
+        refuse_tracked_local_config(local.parent)
+        exclude_local_config(local.parent)
+        config = deep_merge(config, yaml_file(local))
+    return config
+
+
+def as_list(rules, key):
+    value = rules.get(key)
+    if value is None:
+        return []
+    return [str(item) for item in ([*value] if isinstance(value, list) else [value])]
+
+
+def ticket_rules(config):
+    rules = config.get("tickets") or {}
+    if not isinstance(rules, dict):
+        raise Failure(f"`tickets` of {CONFIG_FILE} must be a mapping")
+    unknown = sorted(set(rules) - set(TICKET_KEYS))
+    if unknown:
+        raise Failure(f"unknown key(s) under `tickets` of {CONFIG_FILE}: {', '.join(unknown)} "
+                      f"(known: {', '.join(TICKET_KEYS)})")
+    tracker = rules.get("tracker", "none")
+    if tracker not in TRACKERS:
+        raise Failure(f"tickets.tracker is {tracker}: one of {', '.join(TRACKERS)}")
+    if tracker == "none":
+        return None
+    mode = rules.get("mode", "create")
+    if mode not in TICKET_MODES:
+        raise Failure(f"tickets.mode is {mode}: one of {', '.join(TICKET_MODES)}")
+    verdicts = as_list(rules, "verdicts") or ["pre-existing"]
+    for key, allowed in (("verdicts", TICKET_VERDICTS), ("kinds", KINDS), ("severities", SEVERITIES)):
+        wrong = [value for value in (verdicts if key == "verdicts" else as_list(rules, key)) if value not in allowed]
+        if wrong:
+            raise Failure(f"tickets.{key} has {', '.join(wrong)}: among {', '.join(allowed)}")
+    if tracker == "linear" and not rules.get("team"):
+        raise Failure("tickets.team is required with tracker linear")
+    return {"tracker": tracker, "mode": mode, "verdicts": verdicts, "kinds": as_list(rules, "kinds"),
+            "severities": as_list(rules, "severities"), "labels": as_list(rules, "labels"),
+            "assignee": str(rules.get("assignee") or ""), "repo": rules.get("repo"), "team": rules.get("team"),
+            "project": rules.get("project"), "workspace": rules.get("workspace")}
+
+
+def ticket_retained(finding, rules):
+    if rules is None or finding["status"] != "left" or finding.get("verdict") not in rules["verdicts"]:
+        return False
+    if rules["kinds"] and finding["kind"] not in rules["kinds"]:
+        return False
+    return not rules["severities"] or finding.get("severity") in rules["severities"]
+
+
+def missing_tickets(state, rules):
+    return [f for f in state["findings"] if ticket_retained(f, rules) and not f.get("ticket")]
+
+
+def ticket_body(finding, pull, head):
+    where = location_link(finding.get("at"), pull["repo"], head) or "not recorded"
+    return "\n".join([
+        f"Finding left unfixed as `{finding['verdict']}` by the agentic review of {pull['url']}.",
+        "",
+        f"- Finding: {finding['title']} ({kind_cell(finding)})",
+        f"- Where: {where}",
+        f"- Why it was left in the pull request: {finding['reason']}",
+        "",
+        TICKET_MARKER,
+        "",
+    ])
+
+
+def assignee_flag(assignee):
+    return "@me" if assignee == "me" else assignee
+
+
+def same_title(issue, title):
+    return issue["title"].strip().casefold() == title.strip().casefold()
+
+
+def github_open_ticket(rules, repo, title):
+    words = re.sub(r"[\"\\]", " ", title).strip()
+    output = gh("issue", "list", "-R", repo, "--state", "open", "--search", f"\"{words}\" in:title",
+                "--json", "url,title", "--limit", "50")
+    return next((issue["url"] for issue in json.loads(output or "[]") if same_title(issue, title)), None)
+
+
+def github_create_ticket(rules, repo, finding, body):
+    args = ["issue", "create", "-R", repo, "--title", finding["title"], "--body-file", "-"]
+    for label in rules["labels"]:
+        args += ["--label", label]
+    if rules["assignee"]:
+        args += ["--assignee", assignee_flag(rules["assignee"])]
+    output = gh(*args, input_text=body)
+    match = re.search(r"https://\S+/issues/\d+", output)
+    if not match:
+        raise Failure(f"gh issue create printed no issue URL: {output.strip()}")
+    return match.group(0)
+
+
+def linear(rules, *args, input_text=None):
+    workspace = ["--workspace", rules["workspace"]] if rules.get("workspace") else []
+    return run(["linear", *workspace, *args], input_text=input_text).stdout
+
+
+def linear_open_ticket(rules, title):
+    states = [arg for state in LINEAR_OPEN_STATES for arg in ("--state", state)]
+    output = linear(rules, "issue", "query", "--team", rules["team"], "--search", title, *states,
+                    "--limit", "50", "--json")
+    return next((issue["url"] for issue in json.loads(output or "[]") if same_title(issue, title)), None)
+
+
+def linear_create_ticket(rules, finding, body):
+    args = ["issue", "create", "--team", rules["team"], "--title", finding["title"],
+            "--description-file", "-", "--no-input", "--yes"]
+    for label in rules["labels"]:
+        args += ["--label", label]
+    if rules["assignee"]:
+        args += ["--assignee", assignee_flag(rules["assignee"])]
+    if rules.get("project"):
+        args += ["--project", rules["project"]]
+    output = linear(rules, *args, input_text=body)
+    match = re.search(r"https://linear\.app/\S+/issue/\S+", output)
+    if match:
+        return match.group(0)
+    url = linear_open_ticket(rules, finding["title"])
+    if url is None:
+        raise Failure(f"linear issue create printed no issue URL and none was found back: {output.strip()}")
+    return url
+
+
+def file_tickets(state, rules, pull, head, dry_run):
+    lines = []
+    repo = rules.get("repo") or pull["repo"]
+    where = repo if rules["tracker"] == "github" else f"Linear team {rules['team']}"
+    for finding in missing_tickets(state, rules):
+        body = ticket_body(finding, pull, head)
+        existing = github_open_ticket(rules, repo, finding["title"]) if rules["tracker"] == "github" \
+            else linear_open_ticket(rules, finding["title"])
+        if existing:
+            lines.append(f"{finding['id']}: open ticket already there, recorded: {existing}")
+        elif rules["mode"] == "propose" or dry_run:
+            prefix = "[dry-run] " if dry_run and rules["mode"] == "create" else ""
+            lines.append(f"{prefix}{finding['id']}: ticket to file in {where}, then "
+                         f"`agentic-review finding --id {finding['id']} --ticket <url>`:\n"
+                         f"  title: {finding['title']}\n" + "".join(f"  | {line}\n" for line in body.splitlines()))
+            continue
+        else:
+            existing = github_create_ticket(rules, repo, finding, body) if rules["tracker"] == "github" \
+                else linear_create_ticket(rules, finding, body)
+            lines.append(f"{finding['id']}: ticket created: {existing}")
+        if not dry_run:
+            finding["ticket"] = existing
+            save_state(state)
+    return lines
+
+
 def command_check(args):
     state = load_state(args)
     if not state["passes"]:
@@ -799,6 +1044,11 @@ def gate_reasons(state, pull, result, required):
             reasons.append(f"{label}: {human_reason(finding)}")
         if finding["pass"] != first_pass:
             reasons.append(f"{label}: raised after the first pass, the fixes did not converge")
+    rules = ticket_rules(load_config())
+    for finding in missing_tickets(state, rules):
+        reasons.append(f"{finding['id']} {kind_cell(finding)} \"{finding['title']}\": left as {finding['verdict']} "
+                       f"without a ticket, which {CONFIG_FILE} requires: publish again, or record one with "
+                       f"`finding --id {finding['id']} --ticket <url>`")
     for gap in risk_gaps(state).get("rollback_cost", []):
         reasons.append(f"rollback cost \"{gap}\": a one-way door waits for a human")
     if pull["headRefOid"] != result["head"]:
@@ -906,12 +1156,15 @@ def command_publish(args):
                       "push or pull first")
     if args.note is not None:
         state["note"] = args.note
+    rules = ticket_rules(load_config())
     base = resolve_base(args, pull)
     result = coverage(state, base)
     risk = state.get("risk")
     if result["covered"] and risk is not None and risk.get("digest") != result["digest"]:
         raise Failure(f"merge risk assessed on {short(risk['head'])}, before the pass covering {short(head)}: "
                       "run `agentic-review risk` again after the last triage")
+    for line in file_tickets(state, rules, pull, head, args.dry_run) if rules else []:
+        print(line)
     status = review_status(state, result)
     description = status_description(state, result)
     comment = find_comment(pull, login)
@@ -1132,6 +1385,9 @@ def parser():
     finding.add_argument("--alternative", help="the other way, with its trade-off")
     finding.add_argument("--commit", help="commit holding the fix, followed through autosquash by subject")
     finding.add_argument("--run", type=positive, help="in thorough mode, the run of the pass that raised it")
+    finding.add_argument("--ticket", metavar="URL",
+                         help=f"the ticket tracking a finding left unfixed, required by {CONFIG_FILE} when it "
+                              "enables tickets; publish files it itself in create mode")
 
     runs = add("runs", "record how many fresh runs a pass made in thorough mode, before one triage", command_runs)
     runs.add_argument("count", type=positive)
