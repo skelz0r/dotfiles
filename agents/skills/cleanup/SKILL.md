@@ -190,8 +190,9 @@ PR's media and of the tab.
    56 vanished still open on 27 items (SKE-335, SUP-104, DIN-198).
    Only on an item still on `pr` with such points open: do each one
    you can now, then repost the list once with `--template pr
-   --fields -` and the item's current `--status` (without it a `done`
-   item reopens as `info`): the done ones `"state": "done"` (a
+   --fields -`, with `--status done` on an archived item (without it
+   the item reopens as `info`) and no `--status` otherwise (a
+   `waiting` reposted ends a snooze): the done ones `"state": "done"` (a
    point « coché par … » counts as done), the others left out, so
    withdrawn, and carried into `remaining` under the same key. Left
    in the list open, they would still count as dropped follow-ups.
