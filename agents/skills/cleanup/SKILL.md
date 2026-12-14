@@ -188,8 +188,10 @@ PR's media and of the tab.
    template, which `navette show <item id>` lists under « Après le
    merge »: the `wrap_up` closes them whatever their state, so 36 of
    56 vanished still open on 27 items (SKE-335, SUP-104, DIN-198).
-   Do each one you can now, then repost the list once with
-   `--template pr --fields -`: the done ones `"state": "done"` (a
+   Only on an item still on `pr` with such points open: do each one
+   you can now, then repost the list once with `--template pr
+   --fields -` and the item's current `--status` (without it a `done`
+   item reopens as `info`): the done ones `"state": "done"` (a
    point « coché par … » counts as done), the others left out, so
    withdrawn, and carried into `remaining` under the same key. Left
    in the list open, they would still count as dropped follow-ups.
