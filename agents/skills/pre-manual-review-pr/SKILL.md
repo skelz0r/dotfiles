@@ -227,6 +227,30 @@ wrong day, a debug line left in, a missing migration) ends with
 « **à corriger avant merge** »: it withdraws the « Approuver et
 merger » option (step 5).
 
+### Into the fields of `review_request`
+
+The triage is posted with `--template review_request` (step 5), never
+as a bare description: 3 review items of 5 went out without it
+(DIN-203, DIN-205, DIN-208, template-drift audit SKE-340), and their
+points stayed prose the user could not give a verdict on. Split
+`triage.md` into `$SCRATCH/triage.json` (`navette template
+review_request` gives the fields):
+
+- `summary`: the opening lines, what the PR does and what its tests
+  cover, plus the « Auto-mergeable » or risk line;
+- `points`: each « À regarder » point, `text` the point, `url` the
+  pinned blob link, `body` its ```` ```diff <path> ```` hunk, `key` a
+  stable slug;
+- `tradeoffs`: each decision of an **Analyse**, `key` `d1`, `d2`…,
+  `status` `blocking`, `to_decide` or `accepted`, `body` the fact,
+  its source and the proposal, `url` the pinned link;
+- `verified`: the « Vérifié » line.
+
+The description, `$SCRATCH/rest.md`, keeps only what no field holds:
+« Le flux », « Ce qui change », « Pas couvert par les tests », « Lire
+sur GitHub » of an **Analyse**; none on a **Court** or **Standard**. A re-triage on a new
+head reposts the whole lists, same keys.
+
 A pull request labelled `auto-mergeable:*` merges without the user:
 say it in the first line (« Auto-mergeable : se mergera sans toi si la
 CI passe ») and keep the triage short.
@@ -251,7 +275,8 @@ come back here:
 navette post --key "review:<name>:pr-<number>" --type review \
   --title "[Demande de review] <owner>/<name>#<number> <title>" \
   --status waiting --pr "<PR URL>" \
-  --description "$(cat "$SCRATCH/triage.md")" \
+  --template review_request --fields "$SCRATCH/triage.json" \
+  [--description "$(cat "$SCRATCH/rest.md")"] \
   --option "Approuver et merger" --option "Approuver seulement" \
   --option "Pas pour moi, archive"
 ```
@@ -294,7 +319,9 @@ with `--team <slug>`.
 
 `navette post` may warn that the pull request is not on one of the
 user's branches: expected, the item tracks a pull request to review,
-not one to ship. Report the warning, do not work around it.
+not one to ship. Report the warning, do not work around it. A
+`template_pr_expected` warning means the post went out without
+`--template review_request`: post it again with it.
 
 ## 6. Visual proofs
 
