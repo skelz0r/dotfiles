@@ -171,8 +171,9 @@ PR's media and of the tab.
    ```
 
    `navette template wrap_up` gives the fields. `outcome` is `merged`
-   for a merged PR or a direct push, `closed` for a PR closed
-   unmerged, `abandoned` for a plan abandoned, `duplicate` for a topic
+   for a merged PR or a direct push, `delivered` for work shipped
+   without code (a report, an answer, a configuration outside git),
+   `closed` for a PR closed unmerged, `abandoned` for a plan abandoned, `duplicate` for a topic
    done meanwhile elsewhere. `cleaned` has one entry per thing
    removed (worktree, branche, bases, médias). `remaining` lists the follow-ups not done, `[]`
    when all is done.
