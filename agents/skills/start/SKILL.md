@@ -142,6 +142,12 @@ inside the other inherits its variable, so herdr is checked first):
        would merge it before the user's review;
      - internal tooling pushed directly: run `/cleanup` right away, which
        archives the item;
+     - a pull request the project's `CLAUDE.md` lets the session merge
+       itself (an autonomous bugfix or refactoring): once merged, run
+       `/cleanup`, never the project's removal script alone nor a
+       plain `--status done` post, so the item ends on `--template
+       wrap_up` with its `after_merge` points settled (SUP-103,
+       SUP-117 ended without template that way);
      - blocked on the user: `--status waiting`, what is expected in the
        first line, and still the template of the phase. A PR stays on
        `--template pr`: the blocker goes in `conditions` (what must hold
