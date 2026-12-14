@@ -146,8 +146,11 @@ inside the other inherits its variable, so herdr is checked first):
        itself (an autonomous bugfix or refactoring): once merged, run
        `/cleanup`, never the project's removal script alone nor a
        plain `--status done` post, so the item ends on `--template
-       wrap_up` with its `after_merge` points settled (SUP-103,
-       SUP-117 ended without template that way);
+       wrap_up` with its `after_merge` points settled. A project
+       procedure that stops at the merge does not end the topic:
+       SUP-103, SUP-117 and SUP-118 were posted `unread` after
+       `bin/local-merge-pr`, never cleaned up, and archived by hand
+       without template;
      - blocked on the user: `--status waiting`, what is expected in the
        first line, and still the template of the phase. A PR stays on
        `--template pr`: the blocker goes in `conditions` (what must hold

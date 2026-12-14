@@ -179,18 +179,20 @@ PR's media and of the tab.
 
    Every worktree ends on this `wrap_up`, with or without a pull
    request: without one, link the commits or the deliverable instead
-   of the PR. Six items with a merged PR ended without any template
-   (SUP-103, SUP-117: closed by a plain `done` post; SUP-79: stamped
-   `--type cleanup`), template-drift audit SKE-340.
+   of the PR. Merged items ended without any template when no cleanup
+   ran (SUP-103, SUP-117, SUP-118: posted `unread` after the merge,
+   then archived by hand) or when it stamped `--type cleanup` on a new
+   item (SUP-79), template-drift audit SKE-340.
 
    Before that post, settle the `after_merge` points of the `pr`
    template, which `navette show <item id>` lists under « Après le
    merge »: the `wrap_up` closes them whatever their state, so 36 of
    56 vanished still open on 27 items (SKE-335, SUP-104, DIN-198).
-   Do each one you can now; repost the whole list once with
-   `--template pr --fields -`, the done ones `"state": "done"` (a
-   point « coché par … » counts as done); carry each one left into
-   `remaining`, same key.
+   Do each one you can now, then repost the list once with
+   `--template pr --fields -`: the done ones `"state": "done"` (a
+   point « coché par … » counts as done), the others left out, so
+   withdrawn, and carried into `remaining` under the same key. Left
+   in the list open, they would still count as dropped follow-ups.
 
    The inbox shows the outcome, what was cleaned, what remains and
    the points of the earlier template in one card: the description
