@@ -1,6 +1,6 @@
 ---
 name: pr-proof
-description: Prove that a pull request's change works, in the single proof comment of the PR rewritten at each push — read the diff, derive the proofs it requires (screencast when an interaction changed, before/after captures when a rendering changed, a review guide past ~500 hand-written lines, ~20 files or when stacked, a real run for backend changes, a test seen failing without the fix), post nothing when there is no artefact, produce them through verify-<app> / bin/qa, screencast, gh-image and pr-review-guide, then post or replace the comment on a fixed skeleton and record the proof on the navette inbox item of the work. Use after every push of one's own pull request (feature, bugfix, refactoring), when start or codex-review hand over to it, when the user says "prouve la PR", "poste la preuve", "mets à jour le commentaire de preuve", "proof comment", or when a proof comment cites an outdated SHA. Not the proof of review: that one is codex-review's.
+description: Prove that a pull request's change works, in the single proof comment of the PR rewritten at each push — read the diff, derive the proofs it requires (screencast when an interaction changed, before/after captures when a rendering changed, pinned and gathered in a visual diff page with a slider past one screen, a review guide past ~500 hand-written lines, ~20 files or when stacked, a real run for backend changes, a test seen failing without the fix), post nothing when there is no artefact, produce them through verify-<app> / bin/qa, screencast, gh-image and pr-review-guide, then post or replace the comment on a fixed skeleton and record the proof on the navette inbox item of the work. Use after every push of one's own pull request (feature, bugfix, refactoring), when start or codex-review hand over to it, when the user says "prouve la PR", "poste la preuve", "mets à jour le commentaire de preuve", "proof comment", or when a proof comment cites an outdated SHA. Not the proof of review: that one is codex-review's.
 ---
 
 # pr-proof
@@ -73,6 +73,34 @@ which proof was left out and why.
   same seed, account and viewport; for a mail, its preview. When the base
   cannot run cheaply, say what "before" shows instead. Saved in
   `~/share/screenshots/`, named `<screen>-before.png` / `-after.png`.
+- **Pins and visual diff**: pin what changed when a reviewer would
+  have to hunt for it on the capture (a moved button, one label in a
+  dense page). With two screens or viewports or more, or a journey
+  with steps, also build the visual diff page: per screen a before /
+  after slider with the pins, then the steps (expected, seen) and the
+  files touched, linked at the head. Read each pin's box while the
+  "after" page is open, in CSS px (drop `scrollX` / `scrollY` for a
+  viewport capture):
+
+  ```bash
+  agent-browser eval "(e => { const r = e.getBoundingClientRect(); return [r.left + scrollX, r.top + scrollY, r.width, r.height].map(Math.round) })(document.querySelector('<selector>'))"
+  ```
+
+  ```json
+  {"repo": "OWNER/REPO", "pr": 12, "lang": "fr",
+   "screens": [{"name": "Contacts", "viewport": "1280 px", "css_width": 1280,
+     "before": "/abs/contacts-before.png", "after": "/abs/contacts-after.png",
+     "pins": [{"box": [24, 310, 420, 56], "title": "Bouton déplacé", "note": "optional"}]}],
+   "steps": [{"title": "Filtrer par équipe", "expected": "2 tâches", "seen": "2 tâches", "status": "passed"}]}
+  ```
+
+  `scripts/visual-diff.py spec.json -o ~/share/<slug>` writes the page
+  and `<after>-pinned.png` per pinned screen: attach that one to the
+  comment in place of the plain "after". Publish the folder as
+  `static-page` describes: under the review guide's folder
+  (`<guide folder>/visual-diff`) when there is one, else
+  `<repo>-pr-<n>-visual-diff-<8 hex>`, behind a password when the
+  repository is private or the feature unreleased.
 - **Review guide**: the `pr-review-guide` skill, published on
   assets.delmai.re; for a stacked PR it covers only this PR's commits.
 - **Measures** when the change is about a number (time, count, size):
@@ -101,6 +129,7 @@ Watch at deploy: <concrete risk: migration order, third-party contract, data vol
 
 <screencast(s), then before / after side by side>
 
+Visual diff: <url>
 Review guide: <url>
 
 Ran: <command or environment> → <what it returned>
