@@ -26,7 +26,8 @@ scope    Read the pull request diff and print the proofs it requires:
          review guide (size or stacked), CI statuses and test files at
          the head commit, all linked.
 publish  Check the comment against the skeleton (starts with the head
-         commit link, at most ${MAX_TEXT_CHARS} characters of text outside media
+         commit link, refused when the head moved since or the PR is
+         no longer open, at most ${MAX_TEXT_CHARS} characters of text outside media
          and links, holds an artefact, no Tests line, no CI line when all
          green, no media already in the description), then create or
          replace the single proof comment.
@@ -188,6 +189,9 @@ MEDIA_URL='https://github\.com/user-attachments/[^ )"]+'
 check_body() {
   local sha="$1" pr="$2" first length description duplicated red
   first=$(grep -m1 -v '^[[:space:]]*$' < <(grep -vF -- "$MARKER" "$BODY_FILE") || true)
+  if [[ "$first" =~ /commit/([0-9a-f]{40}) && "${BASH_REMATCH[1]}" != "$sha" ]]; then
+    die "head moved from ${BASH_REMATCH[1]:0:9} to ${sha:0:9} while the proof was produced: rerun scope, then capture again every journey or screen whose code changed (git range-diff); do not just paste the new SHA"
+  fi
   [[ "$first" =~ ^Proof\ at\ \[${sha:0:9}\]\(https://github\.com/[^/]+/[^/]+/commit/${sha}\) ]] \
     || die "first line must start with: Proof at [${sha:0:9}](https://github.com/$REPO/commit/$sha)"
   length=$(visible_text_length "$BODY_FILE")
@@ -218,7 +222,8 @@ publish() {
   [[ -n "$BODY_FILE" && -f "$BODY_FILE" ]] || die "--body-file required"
   local explicit_repo="$REPO"
   resolve_repo
-  sha=$(gh pr view "$pr" -R "$REPO" --json headRefOid -q .headRefOid)
+  read -r sha state < <(gh pr view "$pr" -R "$REPO" --json headRefOid,state -q '"\(.headRefOid) \(.state)"')
+  [[ "$state" == "OPEN" ]] || die "pull request #$pr is $state: no proof to publish"
   if [[ -z "$explicit_repo" ]] && git rev-parse --git-dir > /dev/null 2>&1 && [[ "$(git rev-parse HEAD)" != "$sha" ]]; then
     echo "${YELLOW}local HEAD differs from the pushed head ${sha:0:9}: the proof is about the pushed one${RESET}" >&2
   fi

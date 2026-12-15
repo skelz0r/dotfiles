@@ -138,8 +138,9 @@ Not verified: <what, and why>
 ```
 
 Reference each attached file in the body by its absolute path, as
-`gh-image` describes. `publish` checks the first line against the head
-commit and the length cap, then:
+`gh-image` describes. `publish` refuses a PR no longer open and a
+body whose SHA is no longer the head (pushed while the proof was
+produced), checks the length cap, then:
 
 - with new media: posts a new comment through `gh pr comment --attach`
   (the only command that uploads), records the files with
