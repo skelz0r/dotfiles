@@ -42,7 +42,7 @@ a { color: #0969da; }
 section { background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 16px; margin-top: 20px; }
 h2 { font-size: 17px; margin: 0 0 12px; }
 .meta { color: var(--muted); font-size: 13px; }
-.compare { position: relative; display: grid; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: #fff; touch-action: none; cursor: ew-resize; }
+.compare { position: relative; display: grid; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: #fff; touch-action: pan-y; cursor: ew-resize; }
 .compare > * { grid-area: 1 / 1; }
 .compare img { width: 100%; display: block; align-self: start; user-select: none; -webkit-user-drag: none; }
 .compare .before { align-self: stretch; background: #eaeef2; clip-path: inset(0 calc(100% - var(--position)) 0 0); z-index: 1; }
@@ -181,7 +181,7 @@ def screen_section(screen, index, output, labels):
 <section>
   <h2>{html.escape(screen['name'])}{viewport}</h2>
   <div>
-    <div class="compare" style="--position: 50%">
+    <div class="compare" style="--position: 0%">
       <img class="after" src="{copies[1]}" alt="{labels['after']}: {html.escape(screen['name'])}">
       <div class="before"><img src="{copies[0]}" alt="{labels['before']}: {html.escape(screen['name'])}"></div>
       <div class="pins" style="aspect-ratio: {width} / {height}">{boxes}</div>
@@ -189,7 +189,7 @@ def screen_section(screen, index, output, labels):
       <span class="tag">{labels['before']}</span>
       <span class="tag right">{labels['after']}</span>
     </div>
-    <input type="range" min="0" max="100" step="0.5" value="50" aria-label="{labels['drag']}">
+    <input type="range" min="0" max="100" step="0.5" value="0" aria-label="{labels['drag']}">
     <p class="hint">{labels['drag']}</p>
   </div>
   {f'<ol class="legend">{legend}</ol>' if legend else ''}
@@ -214,9 +214,10 @@ def steps_section(steps, labels):
 def files_section(repo, pr, labels):
     head = pr["headRefOid"]
     files = sorted(pr["files"], key=lambda file: -(file["additions"] + file["deletions"]))
+    base = pr["baseRefOid"]
     rows = "".join(
-        f'<tr><td><a href="https://github.com/{repo}/blob/{head}/{html.escape(file["path"])}">'
-        f'{html.escape(file["path"])}</a></td>'
+        f'<tr><td><a href="https://github.com/{repo}/blob/{base if file["changeType"] == "DELETED" else head}/'
+        f'{html.escape(file["path"])}">{html.escape(file["path"])}</a></td>'
         f'<td class="num added">+{file["additions"]}</td><td class="num deleted">−{file["deletions"]}</td></tr>'
         for file in files)
     return f"""
