@@ -202,6 +202,17 @@
           }
         ]
       }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "hook=~/dotfiles/claude/hooks/block-navette-info-handback.sh; [ -x \"$hook\" ] || exit 0; exec \"$hook\"",
+            "timeout": 15
+          }
+        ]
+      }
     ]
   }
 }

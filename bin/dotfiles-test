@@ -47,7 +47,8 @@ Suites:
   smoke     bin --help, zsh and vim startup, statusline, install dry run
   tests     behaviour tests: install.sh, migration, upload-assets prepare,
             gh-media-log, tidy-commits, agentic-review, block-secrets,
-            block-hook-bypass, block-plan-only, git-hooks, herdr-dispatch,
+            block-hook-bypass, block-plan-only, block-navette-info-handback,
+            git-hooks, herdr-dispatch,
             cve-watch, meeting-watch, ci-watch, ci-slot, rubocop-ratchet,
             the selection of dotfiles-test --changed and the
             opt-in of the global

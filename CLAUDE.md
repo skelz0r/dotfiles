@@ -66,7 +66,8 @@ Behaviour tests exist only where a bug costs data or exposure
 tidy-commits, agentic-review publish, review-watch and review-dispatch,
 pre-manual-review-pr media downloads,
 ci-watch and ci-dispatch,
-block-secrets, block-hook-bypass and block-plan-only hooks, global
+block-secrets, block-hook-bypass, block-plan-only and
+block-navette-info-handback hooks, global
 git hooks, herdr-dispatch queue, answers and VERSION bump,
 fanout-gate admission and release of fan-out sessions, new tabs and Claude accounts,
 the account dclaude picks for a folder,
