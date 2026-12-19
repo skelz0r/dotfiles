@@ -127,8 +127,10 @@ inside the other inherits its variable, so herdr is checked first):
      same `--type` and `--title` and `--status info`. That repost
      attaches the session link and the pane to the new session (the
      item step 5 posts carries neither), and creates the item if the
-     new session gets there first. Then update that key when the work
-     ends, before handing back:
+     new session gets there first. Then update that key before every
+     hand-back, not only at the end: a turn that ends waiting on the
+     user, a framing or a `/grilling` recap to validate included, moves
+     the item out of `info` first (a Stop hook reminds it once):
      - PR opened, with its two proofs below: `--status waiting
        --template pr --fields -`, `--link` to the PR, a one-line
        description "à relire et merger". `navette template pr` gives the

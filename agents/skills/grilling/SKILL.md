@@ -53,6 +53,13 @@ nothing left silently assumed. Recap the settled decisions, the options
 rejected and the cases the user gave, then do not act on it until the
 user confirms you have reached a shared understanding.
 
+When the session has a navette item (a topic run through `/start`),
+that wait is a hand-back: before writing the recap, post it on the
+item, `--status waiting --template plan`, the recap in its fields and
+a validation point in `questions` (navette-inbox, « Before handing
+back »). Rounds inside the session move nothing: the user answers
+them in the terminal, within the turn.
+
 When the next step is implementation, offer to hand it off with `/start`:
 the recap is the core of its brief, the user's cases become the cases to
 test.
