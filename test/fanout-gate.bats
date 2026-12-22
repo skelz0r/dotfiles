@@ -392,3 +392,41 @@ panes() {
   [ "${#lines[@]}" -le 14 ]
   [[ "$output" =~ \+[0-9]\ more ]]
 }
+
+lock_owner_is() {
+  [[ "$(readlink "$FANOUT_GATE_STATE_DIR/lock")" == "$1" ]]
+}
+
+@test "a tab closed while its gate checks the other sessions blocks nobody" {
+  local waiter tries=0
+  session a --limit 1
+  wait_for "$WORK/a.started"
+  stub herdr "touch \"$WORK/checking\"; sleep 1; echo '{\"result\":{\"pane\":{\"agent_status\":\"working\"}}}'"
+  session b --limit 1
+  waiter="$(cat "$WORK/b.pid")"
+  wait_for "$WORK/checking"
+  until lock_owner_is "$waiter"; do
+    tries=$((tries + 1))
+    [[ "$tries" -lt 200 ]] || { echo "b never held the lock"; return 1; }
+    sleep 0.02
+  done
+  kill -HUP "$waiter"
+  wait "$waiter" || true
+  [[ ! -L "$FANOUT_GATE_STATE_DIR/lock" ]]
+}
+
+@test "every session behind a dead lock starts, none lost" {
+  local index
+  export FANOUT_GATE_POLL_SECONDS=0.5 FANOUT_GATE_PROBE_SECONDS=60
+  bash -c 'exit 0' &
+  local dead=$!
+  wait "$dead"
+  mkdir -p "$FANOUT_GATE_STATE_DIR"
+  ln -s "$dead" "$FANOUT_GATE_STATE_DIR/lock"
+  for index in 1 2 3 4 5 6 7 8; do
+    session "s$index"
+  done
+  for index in 1 2 3 4 5 6 7 8; do
+    wait_for "$WORK/s$index.started"
+  done
+}

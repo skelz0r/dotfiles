@@ -120,21 +120,30 @@ alive() {
   [[ -n "$1" ]] && kill -0 "$1" 2> /dev/null
 }
 
+break_lock_of_dead() {
+  perl -MFcntl=:flock -e '
+    my ($lock, $owner) = @ARGV;
+    open(my $takeover, ">>", "$lock.takeover") or exit;
+    flock($takeover, LOCK_EX) or exit;
+    my $current = readlink($lock);
+    unlink($lock) if defined $current && $current eq $owner && !kill(0, $owner);
+  ' "$LOCK_FILE" "$1" || true
+}
+
 lock() {
   local owner
   mkdir -p "$HOLDERS_DIR" "$QUEUE_DIR"
   until ln -s "$$" "$LOCK_FILE" 2> /dev/null; do
     owner="$(readlink "$LOCK_FILE" 2> /dev/null || true)"
     if [[ -n "$owner" ]] && ! alive "$owner"; then
-      rm -f "$LOCK_FILE"
-      continue
+      break_lock_of_dead "$owner"
     fi
     sleep 0.05
   done
 }
 
 unlock() {
-  rm -f "$LOCK_FILE"
+  [[ "$(readlink "$LOCK_FILE" 2> /dev/null || true)" != "$$" ]] || rm -f "$LOCK_FILE"
 }
 
 load_entry() {
@@ -317,7 +326,7 @@ try_admit() {
 }
 
 run_command() {
-  local name="" limit="${FANOUT_GATE_LIMIT:-$DEFAULT_LIMIT}" ticket shown="" reason
+  local name="" limit="${FANOUT_GATE_LIMIT:-$DEFAULT_LIMIT}" ticket="" shown="" reason
   while [[ $# -gt 0 ]]; do
     case "$1" in
       -n | --name) name="${2:?--name needs a value}"; shift 2 ;;
@@ -331,12 +340,12 @@ run_command() {
   positive_integer "$limit" "the limit"
   name="${name:-$*}"
 
+  trap '[[ -z "$ticket" ]] || rm -f "$ticket"; exit 130' INT TERM HUP
   lock
   ticket="$(next_ticket)"
   ENTRY_PID="$$" ENTRY_NAME="$name" ENTRY_PANE="${HERDR_PANE_ID:-}" ENTRY_LIMIT="$limit" ENTRY_SINCE="$(date +%s)" ENTRY_IDLE_SINCE="" ENTRY_RELEASED=""
   write_entry "$ticket"
   unlock
-  trap 'rm -f "$ticket"; exit 130' INT TERM HUP
 
   while true; do
     lock
@@ -673,6 +682,8 @@ status_command() {
 }
 
 main() {
+  trap unlock EXIT
+  trap 'exit 130' INT TERM HUP
   case "${1:-}" in
     run) shift; run_command "$@" ;;
     status) shift; status_command "$@" ;;
