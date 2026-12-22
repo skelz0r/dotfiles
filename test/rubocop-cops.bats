@@ -3,6 +3,7 @@
 load helpers
 
 setup() {
+  ORIGINAL_PATH="$PATH"
   local ruby_bin
   ruby_bin="$(dirname "$(rbenv which rubocop 2> /dev/null || command -v rubocop)")"
   setup_sandbox
@@ -21,6 +22,36 @@ base_config() {
 
 custom_offenses() {
   rubocop --cache false --format emacs 2> /dev/null | grep -o 'Custom/[A-Za-z]*' | sort | uniq -c | awk '{print $2 "=" $1}' | paste -sd' ' -
+}
+
+install_rbenv_with_versions() {
+  local rbenv_bin version tool
+  rbenv_bin="$(PATH="$ORIGINAL_PATH" type -P rbenv)"
+  unset RBENV_VERSION RBENV_DIR RBENV_HOOK_PATH
+  export RBENV_ROOT="$BATS_TEST_TMPDIR/rbenv"
+  RUBY_VERSIONS_USED="$BATS_TEST_TMPDIR/ruby-versions-used"
+  for version in "$@"; do
+    mkdir -p "$RBENV_ROOT/versions/$version/bin"
+    for tool in ruby rubocop; do
+      printf '#!/bin/sh\necho "%s %s" >> "%s"\nexec "%s" "$@"\n' \
+        "$tool" "$version" "$RUBY_VERSIONS_USED" "$(type -P "$tool")" > "$RBENV_ROOT/versions/$version/bin/$tool"
+      chmod +x "$RBENV_ROOT/versions/$version/bin/$tool"
+    done
+  done
+  "$rbenv_bin" rehash
+  export PATH="$RBENV_ROOT/shims:$PATH"
+}
+
+project_with_another_ruby_than_home() {
+  { base_config; printf 'inherit_from: .rubocop_ratchet.yml\n'; } > .rubocop.yml
+  install_rbenv_with_versions 1.1.1 2.2.2 3.3.3
+  ln -s "$REPO_ROOT/bin" "$HOME/.bin"
+  echo 1.1.1 > "$HOME/.ruby-version"
+  echo 2.2.2 > .ruby-version
+}
+
+rubocop_ruby_versions() {
+  grep '^rubocop ' "$RUBY_VERSIONS_USED" | sort -u
 }
 
 @test "a project without any config of the custom cops gets none of their offenses" {
@@ -108,4 +139,26 @@ custom_offenses() {
   assert_equal "$(custom_offenses)" ""
   "$REPO_ROOT/bin/rubocop-ratchet"
   assert_equal "$(cat ../.rubocop_ratchet.yml)" "$(printf -- '---\nCustom/NoComments:\n  Allow:\n    inner/app.rb: 1')"
+}
+
+@test "rubocop-ratchet runs RuboCop with the Ruby of the project, not the one of the home" {
+  project_with_another_ruby_than_home
+
+  "$HOME/.bin/rubocop-ratchet" --init Custom/NoComments
+  assert_equal "$(rubocop_ruby_versions)" "rubocop 2.2.2"
+}
+
+@test "rubocop-ratchet runs RuboCop with the Ruby of the project from a subdirectory" {
+  project_with_another_ruby_than_home
+  cd spec
+
+  "$HOME/.bin/rubocop-ratchet" --init Custom/NoComments
+  assert_equal "$(rubocop_ruby_versions)" "rubocop 2.2.2"
+}
+
+@test "rubocop-ratchet keeps the Ruby version set by hand" {
+  project_with_another_ruby_than_home
+
+  RBENV_VERSION=3.3.3 "$HOME/.bin/rubocop-ratchet" --init Custom/NoComments
+  assert_equal "$(rubocop_ruby_versions)" "rubocop 3.3.3"
 }
