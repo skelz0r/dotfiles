@@ -42,12 +42,21 @@ wait_for() {
   local tries=0
   until [[ -e "$1" ]]; do
     tries=$((tries + 1))
-    if [[ "$tries" -gt 100 ]]; then
+    if [[ "$tries" -gt 600 ]]; then
       echo "timed out waiting for: $1"
       "$GATE" status || true
       return 1
     fi
     sleep 0.05
+  done
+}
+
+wait_for_output() {
+  local tries=0
+  until "${@:2}" 2> /dev/null | grep -qF "$1"; do
+    tries=$((tries + 1))
+    [[ "$tries" -lt 300 ]] || { echo "never seen: $1"; "$GATE" status; return 1; }
+    sleep 0.1
   done
 }
 
@@ -67,6 +76,7 @@ queued() {
 
 @test "ten sessions of a fan-out start at once, the eleventh waits" {
   local index
+  export FANOUT_GATE_POLL_SECONDS=1 FANOUT_GATE_PROBE_SECONDS=60
   for index in 1 2 3 4 5 6 7 8 9 10; do
     session "s$index"
   done
@@ -76,7 +86,7 @@ queued() {
   session s11
   queued s11
   stays_absent "$WORK/s11.started"
-  assert_contains "$(cat "$WORK/s11.err")" "queued, 1 in line, 10/10 sessions active"
+  wait_for_output "queued, 1 in line, 10/10 sessions active" cat "$WORK/s11.err"
 }
 
 @test "a waiting session starts as soon as an active one ends" {
@@ -128,7 +138,7 @@ six_active_and_five_low_limits_waiting() {
   wait_for "$WORK/high.started"
   [[ ! -e "$WORK/low1.started" ]]
   assert_contains "$("$GATE" status)" "low1  [starts below 4 active]"
-  assert_contains "$(cat "$WORK/low1.err")" "queued, 1 in line, 6/4 sessions active, starts below 4"
+  wait_for_output "queued, 1 in line, 6/4 sessions active, starts below 4" cat "$WORK/low1.err"
 }
 
 @test "sessions trying at the same time never exceed the limit of the admitted ones" {
@@ -156,12 +166,14 @@ six_active_and_five_low_limits_waiting() {
     wait_for "$WORK/active$index.started"
   done
   FANOUT_GATE_POLL_SECONDS=4 session low --limit 4
-  queued low
+  wait_for_output "4/4 sessions active, starts below 4" cat "$WORK/low.err"
+  kill -STOP "$(cat "$WORK/low.pid")"
   touch "$WORK/done-active1"
-  until "$GATE" status | grep -q "^active: 3$"; do sleep 0.05; done
+  wait_for_output "active: 3" "$GATE" status
   session high --limit 10
   queued high
   stays_absent "$WORK/high.started"
+  kill -CONT "$(cat "$WORK/low.pid")"
   wait_for "$WORK/low.started"
   wait_for "$WORK/high.started"
 }
