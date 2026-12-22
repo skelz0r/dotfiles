@@ -17,6 +17,14 @@ secrets/ or pii/ directory (Read, Grep, Glob, Bash) or run git-crypt
 unlock or git-crypt export-key. Writing under secrets/ or pii/ stays
 allowed: Write tool, shell redirections, mkdir, touch and git add.
 
+A directory named without a trailing / and followed by other arguments
+is refused when the program reads directories: grep, rg, ag, ack, fd,
+find, ls, tree, cp, mv, rsync, scp, tar, zip, diff, ask-local, and git
+diff, show, log, grep, blame or archive after --. A search pattern, an
+excluded path and the destination of a copy are not reads. Let through:
+a recursive search from a parent directory, a glob (pi?/), a path held
+in a variable, a script that reads by itself.
+
 Options:
   -h, --help    Show this help message
 USAGE
@@ -107,6 +115,91 @@ check_command() {
   return 0
 }
 
+options_with_a_value() {
+  case "$1" in
+    grep|egrep|fgrep|zgrep) echo "-A -B -C -m -d -D --include --exclude --exclude-dir --exclude-from --label" ;;
+    rg) echo "-A -B -C -m -g -t -T -d -j -M -r -E --glob --iglob --type --type-not --replace --max-depth --max-count --context --sort --ignore-file" ;;
+    ag|ack) echo "-A -B -C -m -G --ignore --ignore-dir --depth" ;;
+    fd) echo "-e -E -t -d -j -c --extension --exclude --type --max-depth" ;;
+    ls|eza|exa|tree) echo "-I -P -L -o --ignore --hide --ignore-glob" ;;
+    rsync) echo "-e -f --rsh --filter --exclude --include --exclude-from --include-from" ;;
+    tar|bsdtar|gtar) echo "-X -T --exclude --exclude-from --files-from" ;;
+    diff) echo "-x -I -U --exclude" ;;
+  esac
+}
+
+refuse_protected_operand() {
+  local directory
+  for directory in "${PROTECTED_DIRECTORIES[@]}"; do
+    [[ "$1" =~ ^([^!:].*/|/)?$directory$ ]] &&
+      refuse "this command reads a path under a $directory/ directory" "$directory"
+  done
+  return 0
+}
+
+check_invocation() {
+  local program="${1##*/}" index=1 word operands=() valued
+  local takes_pattern=false copies=false archives=false creates=false options_ended=false
+  local words=("$@")
+  case "$program" in
+    grep|egrep|fgrep|zgrep|rg|ag|ack|fd|ask-local) takes_pattern=true ;;
+    cp|mv|rsync|scp|ditto) copies=true ;;
+    tar|bsdtar|gtar) archives=true ;;
+    find|ls|eza|exa|tree|zip|diff) ;;
+    git)
+      while ((index < ${#words[@]})) && [[ "${words[index]}" == -* ]]; do
+        [[ "${words[index]}" == -[cC] ]] && index=$((index + 1))
+        index=$((index + 1))
+      done
+      [[ "${words[index]:-}" =~ ^(diff|show|log|grep|blame|archive)$ ]] || return 0
+      while ((index < ${#words[@]})) && [[ "${words[index]}" != -- ]]; do index=$((index + 1)); done
+      ;;
+    *) return 0 ;;
+  esac
+  valued=" $(options_with_a_value "$program") "
+  [[ "$archives" == true && "${words[1]:-}" =~ ^[a-zA-Z]*c[a-zA-Z]*$ ]] && creates=true
+  for ((; index < ${#words[@]}; index++)); do
+    word="${words[index]}"
+    if [[ "$options_ended" == false && "$word" == -?* ]]; then
+      case "$program:$word" in
+        *:--) options_ended=true; continue ;;
+        find:-[HLPEXdsx]) continue ;;
+        find:*|zip:-x|fd:-[xX]|fd:--exec*) break ;;
+        rg:--files|*grep:--regexp=*|rg:--regexp=*|*grep:--file=*|rg:--file=*) takes_pattern=false; continue ;;
+        *grep:--regexp|rg:--regexp|*grep:--file|rg:--file) takes_pattern=false; index=$((index + 1)); continue ;;
+        cp:-t|mv:-t|cp:--target-directory*|mv:--target-directory*)
+          copies=false
+          [[ "$word" == *=* ]] || index=$((index + 1))
+          continue
+          ;;
+        *tar:--create) creates=true; continue ;;
+      esac
+      [[ "$archives" == true && "$word" =~ ^-[a-zA-Z]*c[a-zA-Z]*$ ]] && creates=true
+      if [[ "$program" =~ ^([efz]?grep|rg)$ && "$word" =~ ^-[a-zA-Z]*[ef]$ ]]; then
+        takes_pattern=false
+        index=$((index + 1))
+      elif [[ "$valued" == *" $word "* || ( "$program" =~ ^([efz]?grep|rg|ag|ack)$ && "$word" =~ ^-[a-zA-Z]+[ABCm]$ ) ]]; then
+        index=$((index + 1))
+      fi
+      continue
+    fi
+    [[ "$program" == find && "$word" == [\(!]* ]] && break
+    if [[ "$takes_pattern" == true ]]; then
+      takes_pattern=false
+      continue
+    fi
+    operands+=("$word")
+  done
+  [[ "$archives" == true && "$creates" == false ]] && return 0
+  [[ "$copies" == true && ${#operands[@]} -gt 0 ]] && unset "operands[${#operands[@]}-1]"
+  for word in ${operands[@]+"${operands[@]}"}; do
+    refuse_protected_operand "$word"
+  done
+  return 0
+}
+
+DIRECTORY_READERS="[efz]?grep|rg|ag|ack|fd|ask-local|cp|mv|rsync|scp|ditto|tar|bsdtar|gtar|find|ls|eza|exa|tree|zip|diff|git"
+
 command -v jq > /dev/null || refuse "jq is missing (brew install jq), so the tool call could not be checked"
 
 INPUT="$(cat)"
@@ -133,6 +226,9 @@ case "$TOOL" in
   Bash)
     COMMAND="$(field .tool_input.command)"
     check_command "$COMMAND"
+    if [[ "$COMMAND" == *secrets* || "$COMMAND" == *pii* ]]; then
+      for_each_invocation "$COMMAND" "$DIRECTORY_READERS" check_invocation
+    fi
     ;;
 esac
 exit 0

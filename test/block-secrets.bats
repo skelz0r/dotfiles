@@ -182,3 +182,43 @@ END"
   PATH="./bin:$PATH" run "$HOOK" <<< "$call"
   assert_equal "$status" 2
 }
+
+@test "a protected directory followed by other arguments is blocked" {
+  assert_blocked Bash command "grep -rn foo config/secrets --include='*.yml'"
+  assert_blocked Bash command "grep -rn foo secrets lib"
+  assert_blocked Bash command "grep -rne foo secrets lib"
+  assert_blocked Bash command "rg token sandbox/pii -g '*.json'"
+  assert_blocked Bash command "cp -r config/secrets /tmp/x"
+  assert_blocked Bash command "find config/secrets -type f -exec cat {} +"
+  assert_blocked Bash command "tar czf - config/secrets lib"
+  assert_blocked Bash command "tar -czf /tmp/x.tgz -C config/secrets ."
+  assert_blocked Bash command "ls config/secrets lib"
+  assert_blocked Bash command "git diff -- config/secrets lib"
+  assert_blocked Bash command "timeout 20 rg token 'my project/sandbox/pii' lib"
+  assert_blocked Bash command 'x="$(grep -r foo config/secrets lib)"'
+}
+
+@test "text, searched words, refs and excluded paths naming a protected directory are allowed" {
+  assert_allowed Bash command "git commit -m 'Keep config/secrets out of the linter' --quiet"
+  assert_allowed Bash command "git commit -F - << 'END'
+Refuse grep foo config/secrets lib
+END"
+  assert_allowed Bash command "rg secrets app"
+  assert_allowed Bash command "grep -rn -A 3 secrets app"
+  assert_allowed Bash command "grep -rn foo . --exclude-dir secrets --include '*.rb'"
+  assert_allowed Bash command "find . -path ./config/secrets -prune -o -name '*.rb' -print"
+  assert_allowed Bash command "tar czf /tmp/x.tgz --exclude ./config/secrets ."
+  assert_allowed Bash command "gh api repos/a/b/actions/secrets --jq .total_count"
+  assert_allowed Bash command "git push origin fix/secrets --force-with-lease"
+  assert_allowed Bash command "git log --grep secrets --oneline"
+}
+
+@test "copying or extracting into a protected directory is allowed" {
+  assert_allowed Bash command "cp template.env config/secrets 2>&1 -v"
+  assert_allowed Bash command "tar xzf scaffold.tgz -C config/secrets --strip-components 1"
+}
+
+@test "Claude Code itself is told not to read personal data" {
+  run jq -e '.permissions.deny | index("Read(**/pii/**)")' "$REPO_ROOT/claude/managed-settings.json"
+  assert_equal "$status" 0
+}

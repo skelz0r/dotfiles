@@ -42,8 +42,8 @@ cannot see.
 |---|---|---|
 | Final newline, no trailing whitespace | git `pre-commit` in `~/dotfiles/git-hooks`, on staged changes | - |
 | Commit subject <= 50, blank line, body <= 72 | git `commit-msg` in `~/dotfiles/git-hooks` | imperative mood, repository's language |
-| No read under `secrets/`, no `git-crypt unlock`/`export-key` | Claude Code PreToolUse hook `~/dotfiles/claude/hooks/block-secrets.sh` (not Codex) | Secrets section: scripts, recursive greps, globs |
-| No read under `pii/` | same hook | Personal data section: what goes there, aggregates only |
+| No read under `secrets/`, no `git-crypt unlock`/`export-key` | Claude Code PreToolUse hook `~/dotfiles/claude/hooks/block-secrets.sh` (not Codex) | Secrets section: scripts, recursive greps from a parent directory, globs, a path held in a variable |
+| No read under `pii/` | same hook, and a `deny` rule of `managed-settings.json` | Personal data section: what goes there, aggregates only |
 | No push to a branch whose ruleset requires a PR; refused too when `gh` cannot tell | git `pre-push` in `~/dotfiles/git-hooks`; its bypasses (`--no-verify`, `commit -n`, `core.hooksPath`) blocked by PreToolUse hook `~/dotfiles/claude/hooks/block-hook-bypass.sh` (not Codex) | a push GitHub accepts with a bypass warning is not allowed; `--no-verify` is mine alone, also in a script, a heredoc run by a shell or `find -exec`, which the hook does not see |
 | Worktree in plan mode: no edit, commit, push, PR, GitHub or Linear post | Claude Code PreToolUse hook `~/dotfiles/claude/hooks/block-plan-only.sh` while `plan-only on` marks it (not Codex) | `plan-only off` only on the user's order to implement; files changed by a shell command (`sed -i`, `>`), `git stash`/`reset`/`tag`, a script written earlier |
 | Hand back on a non-empty « Needs you » only with the session's navette item out of `info` | Claude Code Stop hook `~/dotfiles/claude/hooks/block-navette-info-handback.sh`, once per turn, only when the transcript shows a `navette post --key` (not Codex) | AskUserQuestion rounds inside a turn; the template and options of the waiting item |

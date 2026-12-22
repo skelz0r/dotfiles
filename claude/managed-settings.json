@@ -166,6 +166,7 @@
       "Read(**/*.pem)",
       "Read(**/*.key)",
       "Read(**/secrets/**)",
+      "Read(**/pii/**)",
       "Bash(git-crypt:export-key*)",
       "Bash(git-crypt:unlock*)"
     ]
