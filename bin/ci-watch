@@ -34,6 +34,8 @@ Watched:
   - the head of the default branch of each active repository, once
     every Actions check of it completed (a pending head is skipped);
   - the head of each open, ready pull request of mine.
+A repository GitHub no longer resolves (deleted, access lost) is left
+out and named in the output; the others are still watched.
 Active repositories: those I pushed to or opened a pull request on in
 the last $WINDOW_DAYS days (GitHub events, remembered across runs),
 plus the "include OWNER/NAME" lines of $CONFIG_FILE, minus its
@@ -70,11 +72,28 @@ fail() {
 fail_gh() {
   local error
   error="$(head -n 1 "$1")"
-  if grep -qiE 'HTTP (5[0-9][0-9]|429)|rate limit|timeout|timed out|connection (refused|reset)|could not resolve' "$1"; then
+  if grep -qiE 'HTTP (5[0-9][0-9]|429)|rate limit|timeout|timed out|connection (refused|reset)|could not resolve host|error connecting to' "$1"; then
     echo "GitHub unreachable: $error"
     exit 75
   fi
   fail "gh: $error"
+}
+
+graphql() {
+  local query="$1" answer="$2" status=0
+  gh api graphql -f query="$query" > "$answer" 2> "$WORK/gh.err" || status=$?
+  [[ "$status" -ne 0 ]] || return 0
+  jq -e '[.data[]?] | any(. != null)' "$answer" > /dev/null 2>&1 || fail_gh "$WORK/gh.err"
+  echo "ci-watch: partial GitHub answer: $(paste -sd ' ' "$WORK/gh.err")" >&2
+}
+
+unreadable_repositories() {
+  local answer="$1" repository index=0
+  while IFS= read -r repository; do
+    jq -e --arg alias "r$index" '.data[$alias] == null' "$answer" > /dev/null && echo "$repository"
+    index=$((index + 1))
+  done
+  return 0
 }
 
 checks_fragment() {
@@ -245,7 +264,7 @@ main() {
   command -v jq > /dev/null || fail "jq not found"
 
   local now first_run=false known repositories commits rows live ignored_now red_since
-  local state repository branch sha target committed checks runs keys check key item red_at login fixes=0
+  local state repository branch sha target committed checks runs keys check key item red_at login unreadable="" fixes=0
   trap 'echo "ci-watch: failed at line $LINENO" >&2; exit 2' ERR
   WORK="$(mktemp -d)"
   trap 'rm -rf "$WORK"' EXIT
@@ -254,7 +273,7 @@ main() {
   [[ -f "$AGS_JOB_STATE_DIR/dispatched" || -f "$AGS_JOB_STATE_DIR/ignored" ]] || first_run=true
   { cat "$AGS_JOB_STATE_DIR/dispatched" "$AGS_JOB_STATE_DIR/ignored" 2> /dev/null || true; } | sort -u > "$known"
 
-  gh api graphql -f query="$(pulls_query)" > "$WORK/pulls.json" 2> "$WORK/gh.err" || fail_gh "$WORK/gh.err"
+  graphql "$(pulls_query)" "$WORK/pulls.json"
   login="$(jq -r '.data.viewer.login // empty' "$WORK/pulls.json")"
   [[ -n "$login" ]] || fail "gh: no viewer login"
   gh api "/users/$login/events?per_page=100" --paginate 2> "$WORK/gh.err" | jq -s 'add // []' > "$WORK/events" \
@@ -272,9 +291,9 @@ main() {
   commits="$WORK/commits"
   echo '[]' > "$commits"
   if [[ -s "$repositories" ]]; then
-    repositories_query < "$repositories" > "$WORK/query"
-    gh api graphql -f query="$(cat "$WORK/query")" 2> "$WORK/gh.err" | default_branch_commits > "$commits" \
-      || fail_gh "$WORK/gh.err"
+    graphql "$(repositories_query < "$repositories")" "$WORK/repositories.json"
+    default_branch_commits < "$WORK/repositories.json" > "$commits"
+    unreadable="$(unreadable_repositories "$WORK/repositories.json" < "$repositories" | paste -sd ' ' -)"
   fi
   pull_commits < "$WORK/pulls.json" > "$WORK/pulls"
   jq -s 'add' "$commits" "$WORK/pulls" | failing_rows > "$WORK/states"
@@ -346,7 +365,7 @@ main() {
     if $first_run; then
       echo "first run: $(wc -l < "$ignored_now" | tr -d ' ') red checks recorded, none dispatched"
     else
-      echo "nothing new in $(wc -l < "$repositories" | tr -d ' ') repositories ($(wc -l < "$ignored_now" | tr -d ' ') skipped for a live session)"
+      echo "nothing new in $(wc -l < "$repositories" | tr -d ' ') repositories ($(wc -l < "$ignored_now" | tr -d ' ') skipped for a live session)${unreadable:+, unreadable: $unreadable}"
     fi
     exit 1
   fi

@@ -5,6 +5,8 @@
 # in between.
 #
 
+bats_require_minimum_version 1.5.0
+
 load helpers
 
 setup() {
@@ -24,12 +26,14 @@ setup() {
   echo '[]' > "$BATS_TEST_TMPDIR/events"
   echo '[]' > "$BATS_TEST_TMPDIR/repos"
   echo '[]' > "$BATS_TEST_TMPDIR/pulls"
+  : > "$BATS_TEST_TMPDIR/gone"
   stub gh "case \"\$*\" in
   run\ rerun*) [[ ! -f '$BATS_TEST_TMPDIR/rerun-refused' ]] ;;
   *events*) if [[ -f '$BATS_TEST_TMPDIR/rate-limited' ]]; then echo 'gh: API rate limit exceeded for user ID 1. (HTTP 403)' >&2; exit 1; fi
     cat '$BATS_TEST_TMPDIR/events' ;;
   *author:@me*) jq '{data: {viewer: {login: \"me\"}, search: {nodes: .}}}' '$BATS_TEST_TMPDIR/pulls' ;;
-  *) jq '{data: (to_entries | map({key: \"r\\(.key)\", value: .value}) | from_entries)}' '$BATS_TEST_TMPDIR/repos' ;;
+  *) jq --rawfile gone '$BATS_TEST_TMPDIR/gone' '(\$gone | split(\"\\n\")) as \$gone | {data: (to_entries | map({key: \"r\\(.key)\", value: (if (.value.nameWithOwner | IN(\$gone[])) then null else .value end)}) | from_entries)}' '$BATS_TEST_TMPDIR/repos'
+    if [[ -s '$BATS_TEST_TMPDIR/gone' ]]; then echo \"gh: Could not resolve to a Repository with the name '\$(cat '$BATS_TEST_TMPDIR/gone')'.\" >&2; exit 1; fi ;;
 esac"
   stub navette
   touch "$AGS_JOB_STATE_DIR/ignored"
@@ -212,6 +216,30 @@ prompt_of() {
 
 @test "an exhausted GitHub rate limit skips the run instead of failing the job" {
   touch "$BATS_TEST_TMPDIR/rate-limited"
+  run precheck
+  assert_equal "$status" 75
+}
+
+@test "a red repository is still listed when another one no longer exists on GitHub" {
+  default_branch acme/app abc1234
+  default_branch acme/gone def5678
+  echo acme/gone > "$BATS_TEST_TMPDIR/gone"
+  run --separate-stderr precheck
+  assert_equal "$status" 0
+  assert_equal "$(cut -f1,2 <<< "$output")" "rerun	acme/app"
+}
+
+@test "a repository that no longer exists is named when nothing else is red" {
+  default_branch acme/app abc1234 SUCCESS
+  default_branch acme/gone def5678
+  echo acme/gone > "$BATS_TEST_TMPDIR/gone"
+  run --separate-stderr precheck
+  assert_equal "$status" 1
+  assert_contains "$output" "unreadable: acme/gone"
+}
+
+@test "GitHub out of reach skips the run instead of failing the job" {
+  stub gh "printf 'error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n' >&2; exit 1"
   run precheck
   assert_equal "$status" 75
 }
