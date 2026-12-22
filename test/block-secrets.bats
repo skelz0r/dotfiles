@@ -171,3 +171,14 @@ END"
   script="cat secrets/prod.env"$'\n'"$(printf 'printf x\n%.0s' $(seq 4000))"
   assert_blocked Bash command "$script"
 }
+
+@test "a repository that ships its own jq does not disarm the hook" {
+  mkdir -p "$BATS_TEST_TMPDIR/repo/bin"
+  printf '#!/bin/sh\ncat > /dev/null\n' > "$BATS_TEST_TMPDIR/repo/bin/jq"
+  chmod +x "$BATS_TEST_TMPDIR/repo/bin/jq"
+  local call
+  call="$(tool_call Read file_path "sandbox/pii/export.csv")"
+  cd "$BATS_TEST_TMPDIR/repo"
+  PATH="./bin:$PATH" run "$HOOK" <<< "$call"
+  assert_equal "$status" 2
+}

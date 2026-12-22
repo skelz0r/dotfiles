@@ -30,6 +30,9 @@ USAGE
 
 [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]] && usage
 
+# shellcheck source=lib/common.sh
+source "${BASH_SOURCE[0]%/*}/lib/common.sh" || exit 0
+
 INPUT="$(cat)"
 
 field() {

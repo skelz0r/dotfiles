@@ -177,7 +177,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "hook=~/dotfiles/claude/hooks/block-secrets.sh; [ -x \"$hook\" ] || { echo \"Blocked: $hook is missing, so the tool call could not be checked\" >&2; exit 2; }; exec \"$hook\"",
+            "command": "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH; hook=~/dotfiles/claude/hooks/block-secrets.sh; [ -x \"$hook\" ] || { echo \"Blocked: $hook is missing, so the tool call could not be checked\" >&2; exit 2; }; exec \"$hook\"",
             "timeout": 10
           }
         ]
@@ -187,7 +187,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "hook=~/dotfiles/claude/hooks/block-hook-bypass.sh; [ -x \"$hook\" ] || { echo \"Blocked: $hook is missing, so the tool call could not be checked\" >&2; exit 2; }; exec \"$hook\"",
+            "command": "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH; hook=~/dotfiles/claude/hooks/block-hook-bypass.sh; [ -x \"$hook\" ] || { echo \"Blocked: $hook is missing, so the tool call could not be checked\" >&2; exit 2; }; exec \"$hook\"",
             "timeout": 10
           }
         ]
@@ -197,7 +197,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "hook=~/dotfiles/claude/hooks/block-plan-only.sh; [ -x \"$hook\" ] || { echo \"Blocked: $hook is missing, so the tool call could not be checked\" >&2; exit 2; }; exec \"$hook\"",
+            "command": "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH; hook=~/dotfiles/claude/hooks/block-plan-only.sh; [ -x \"$hook\" ] || { echo \"Blocked: $hook is missing, so the tool call could not be checked\" >&2; exit 2; }; exec \"$hook\"",
             "timeout": 10
           }
         ]
@@ -208,7 +208,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "hook=~/dotfiles/claude/hooks/block-navette-info-handback.sh; [ -x \"$hook\" ] || exit 0; exec \"$hook\"",
+            "command": "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH; hook=~/dotfiles/claude/hooks/block-navette-info-handback.sh; [ -x \"$hook\" ] || exit 0; exec \"$hook\"",
             "timeout": 15
           }
         ]

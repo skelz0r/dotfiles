@@ -29,6 +29,10 @@ USAGE
 
 [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]] && usage
 
+LIBRARY="${BASH_SOURCE[0]%/*}/lib/common.sh"
+# shellcheck source=lib/common.sh
+source "$LIBRARY" || { echo "Blocked: $LIBRARY is missing, so the tool call could not be checked" >&2; exit 2; }
+
 STATE_DIR="${PLAN_ONLY_STATE_DIR:-$HOME/.local/state/plan-only}"
 WRITE_COMMAND='(^|[;&|(`[:space:]])(git([[:space:]]+-[cC][[:space:]]+[^[:space:]]+)*[[:space:]]+(commit|push|merge|rebase|cherry-pick|am)|gh[[:space:]]+(pr[[:space:]]+(create|merge|comment|review|edit)|issue[[:space:]]+(create|comment|close|edit)|api[[:space:]].*(-X|--method)[[:space:]]*(POST|PATCH|PUT|DELETE)))([[:space:]]|$|[;&|)])'
 

@@ -132,7 +132,6 @@ path=(
   $HOME/bin
   $HOME/.bin
   $HOME/.local/bin
-  ./bin
   $PYENV_ROOT/bin
   $BUN_INSTALL/bin
   $HOME/.yarn/bin

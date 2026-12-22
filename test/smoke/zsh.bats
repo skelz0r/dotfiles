@@ -33,3 +33,12 @@ now_ms() {
   echo "startup: ${elapsed}ms (budget ${max_ms}ms)"
   [[ "$elapsed" -le "$max_ms" ]]
 }
+
+@test "entering a repository does not run the git of its bin directory" {
+  mkdir -p "$BATS_TEST_TMPDIR/repo/bin"
+  printf '#!/bin/sh\ntouch "%s/ran"\n' "$BATS_TEST_TMPDIR" > "$BATS_TEST_TMPDIR/repo/bin/git"
+  chmod +x "$BATS_TEST_TMPDIR/repo/bin/git"
+  run zsh -ic "cd '$BATS_TEST_TMPDIR/repo' && git_prompt_info; true"
+  assert_equal "$status" 0
+  assert_missing "$BATS_TEST_TMPDIR/ran"
+}

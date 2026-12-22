@@ -25,6 +25,10 @@ USAGE
 
 [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]] && usage
 
+LIBRARY="${BASH_SOURCE[0]%/*}/lib/common.sh"
+# shellcheck source=lib/common.sh
+source "$LIBRARY" || { echo "Blocked: $LIBRARY is missing, so the tool call could not be checked" >&2; exit 2; }
+
 PROTECTED_DIRECTORIES=(secrets pii)
 QUOTE="[\"']"
 END_OF_WORD='([[:space:]]|$|[;|&)<>])'

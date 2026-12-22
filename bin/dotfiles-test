@@ -188,6 +188,8 @@ pick_for_path() {
       pick_bats_naming "$path" ;;
     claude/statusline-command.sh)
       pick_bats test/smoke/statusline.bats ;;
+    claude/hooks/lib/*)
+      pick_bats test/block-*.bats ;;
     claude/hooks/*)
       pick_bats_naming "$path" ;;
     config/rubocop/*)
