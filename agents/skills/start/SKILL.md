@@ -181,8 +181,8 @@ inside the other inherits its variable, so herdr is checked first):
    otherwise `mktemp -t start-<name>`. Never inside the repository.
 
 4. Open the tab and launch everything in it, so the user can follow the
-   setup output. Starting more than one topic in this run: go through
-   the gate of Fan-out. The command to run in it, passed as a single quoted
+   setup output. Starting more than one topic in this run: follow
+   Fan-out, whose gate takes the sessions that run CIs. The command to run in it, passed as a single quoted
    argument below:
 
    ```bash
@@ -341,7 +341,9 @@ The throughput of the machine is set by its cores: fifty sessions
 started together finish no sooner than ten, they all crawl, and the
 load fails flaky tests that rerun and lengthen the ci-slot queue (on
 11/12 a fan-out of ~50 sessions caused 95 % of the week's 182 h of
-ci-slot waits). So each session of a fan-out goes through
+ci-slot waits). So each session of a fan-out that will run CIs (it
+writes code: a feature, a fix, an audit or a review that also fixes
+what it finds) goes through
 `fanout-gate`: at most 10 active at once (`FANOUT_GATE_LIMIT`, set in
 the shell of the tabs), the others wait in their own tab, before
 their setup script, and start in launch order as a slot frees up.
@@ -350,11 +352,19 @@ active ones, however long that takes, and never holds back those
 behind it with a higher limit: do not raise a limit to get past it.
 `fanout-gate --help` gives when a session stops counting (process
 gone, agent idle or blocked 5 min with no ci-slot step under its
-own directory, those of nested worktrees left out, 4 h held) and when it counts again (back at work);
-`fanout-gate status` lists the active and waiting ones. Their local CIs also queue behind the normal ones with
-`CI_SLOT_PRIORITY=bulk`.
+own directory, those of nested worktrees left out, 4 h held) and when
+it counts again (back at work);
+`fanout-gate status` lists the active and waiting ones. Their local
+CIs also queue behind the normal ones with `CI_SLOT_PRIORITY=bulk`.
 
-Changes to the steps:
+A read-only audit or review never goes through the gate: it uses
+little CPU, and queued behind fixes it waits for nothing (on 22/12
+audits waited nearly 2 h there). Start it directly with the plain
+steps, `CI_SLOT_PRIORITY=bulk` in front of `dclaude`, and write in its
+brief that it changes no code and that any heavy step goes through
+`ci-slot run`.
+
+Changes to the steps, for the sessions that go through the gate:
 
 - Step 3: save the brief under `~/.local/state/fanout-gate/briefs/`,
   not in the scratchpad: a queued session reads it on admission,

@@ -29,11 +29,13 @@ usage() {
   cat << EOF
 Usage: $(basename "$0") COMMAND [ARGS]
 
-Keep at most N sessions of a fan-out (/start --bulk, an ags job handing
-an audit or a review to many worktrees) active at once. Each session is
+Keep at most N sessions of a fan-out that run CIs (/start --bulk, an ags
+job handing fixes to many worktrees) active at once. Each session is
 launched through 'run' in its own tab: it waits there, outside the
 ci-slot queue, and starts in arrival order once fewer than N sessions
-are active. One pool for every fan-out of this machine.
+are active. One pool for every fan-out of this machine. Read-only
+audits and reviews do not go through it: they start at once, their few
+heavy steps queued by ci-slot in the bulk class.
 
 Each session carries its own limit: one whose limit is reached lets
 those behind it with a higher limit start. A low limit thus means "only
