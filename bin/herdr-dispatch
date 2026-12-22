@@ -15,7 +15,7 @@ PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.bin:$HOME/.local/bin:$HOME/.
 export PATH
 unset CDPATH
 
-VERSION="1.1.2"
+VERSION="1.2.0"
 JOB_FORMAT=2
 SEND_JOB_FORMAT=1
 PROTOCOL=1
@@ -108,6 +108,8 @@ Options of enqueue:
                              (default: read from herdr)
   --keep-context             Do not send /clear before the prompt (implied by
                              --new-tab)
+  --bytes N                  Size of the prompt: refused when stdin closes on
+                             another size, a cut connection for instance
   --start                    Queue only the start of the -main, without prompt
                              (stdin not read): a job of kind start, sent once
                              the -main runs (with --workspace or --cwd)
@@ -348,7 +350,7 @@ launch_runner() {
 }
 
 create_job() {
-  local workspace_id="$1" agent="$2" label="$3" clear="$4" tab_cwd="${5:-}" kind="${6:-send}" format="$SEND_JOB_FORMAT" job_id job_dir
+  local workspace_id="$1" agent="$2" label="$3" clear="$4" tab_cwd="${5:-}" kind="${6:-send}" expected_bytes="${7:-}" format="$SEND_JOB_FORMAT" job_id job_dir received_bytes
   valid_queue_target "$agent" || refuse "invalid agent name: $agent"
   [[ -n "$label" ]] || refuse "invalid label"
 
@@ -359,7 +361,17 @@ create_job() {
     : > "$job_dir.tmp/prompt"
     format="$JOB_FORMAT"
   else
-    sed "s/{{job_id}}/$job_id/g" > "$job_dir.tmp/prompt"
+    cat > "$job_dir.tmp/received"
+    received_bytes="$(wc -c < "$job_dir.tmp/received" | tr -d ' ')"
+    if [[ -n "$expected_bytes" && "$received_bytes" != "$expected_bytes" ]]; then
+      rm -rf "$job_dir.tmp"
+      refuse "incomplete prompt: $received_bytes bytes received, $expected_bytes expected"
+    fi
+    if ! sed "s/{{job_id}}/$job_id/g" "$job_dir.tmp/received" > "$job_dir.tmp/prompt" 2> /dev/null; then
+      rm -rf "$job_dir.tmp"
+      refuse "unreadable prompt: invalid text"
+    fi
+    rm "$job_dir.tmp/received"
     if [[ ! -s "$job_dir.tmp/prompt" ]]; then
       rm -rf "$job_dir.tmp"
       refuse "empty prompt"
@@ -390,7 +402,7 @@ tab_workspace_for() {
 }
 
 enqueue_new_tab() {
-  local name="$1" cwd="$2" workspace_id status=0
+  local name="$1" cwd="$2" expected_bytes="$3" workspace_id status=0
   valid_agent_name "$name" || refuse "invalid tab name: $name"
   cwd="$(expand_home "${cwd:-~}")"
   [[ -d "$cwd" ]] || refuse "no such directory: $cwd"
@@ -398,11 +410,11 @@ enqueue_new_tab() {
   workspace_id="$(tab_workspace_for "$cwd")" || status=$?
   [[ "$status" -eq 0 ]] || exit "$status"
   [[ "$workspace_id" =~ $WORKSPACE_ID_PATTERN ]] || refuse "invalid workspace: $workspace_id"
-  create_job "$workspace_id" "$name" "$name" keep "$cwd"
+  create_job "$workspace_id" "$name" "$name" keep "$cwd" send "$expected_bytes"
 }
 
 enqueue() {
-  local workspace_id="" cwd="" home_cwd="" home_target="" new_tab="" targets pane="" label="" clear=clear has_label=false kind=send agent status
+  local workspace_id="" cwd="" home_cwd="" home_target="" new_tab="" targets pane="" label="" clear=clear has_label=false kind=send expected_bytes="" agent status
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --new-tab) [[ $# -ge 2 ]] || fail_usage "--new-tab needs a name"; new_tab="$2"; shift 2 ;;
@@ -413,17 +425,23 @@ enqueue() {
       --label) [[ $# -ge 2 ]] || fail_usage "--label needs a label"; label="$2"; has_label=true; shift 2 ;;
       --keep-context) clear=keep; shift ;;
       --start) kind=start; shift ;;
+      --bytes)
+        [[ $# -ge 2 && "$2" =~ ^(0|[1-9][0-9]*)$ ]] || fail_usage "--bytes needs the size of the prompt in bytes"
+        expected_bytes="$2"
+        shift 2
+        ;;
       -h|--help) usage; exit 0 ;;
       *) fail_usage "unknown enqueue argument: $1" ;;
     esac
   done
   if [[ "$kind" == "start" ]]; then
     [[ -z "$new_tab$home_cwd$pane" && "$clear" == "clear" ]] || fail_usage "--start starts a -main: only --workspace or --cwd, and --label"
+    [[ -z "$expected_bytes" ]] || fail_usage "--start reads no prompt: no --bytes"
     clear=keep
   fi
   if [[ -n "$new_tab" ]]; then
     [[ -z "$workspace_id$home_cwd$pane" ]] && ! $has_label || fail_usage "--new-tab takes only --cwd"
-    enqueue_new_tab "$new_tab" "$cwd"
+    enqueue_new_tab "$new_tab" "$cwd" "$expected_bytes"
     return
   fi
   targets="${workspace_id:+w}${cwd:+c}${home_cwd:+h}"
@@ -448,7 +466,7 @@ enqueue() {
 
   if [[ -n "$pane" ]]; then
     valid_pane_id "$pane" || refuse "invalid pane: $pane"
-    create_job "$workspace_id" "$pane" "$pane" "$clear"
+    create_job "$workspace_id" "$pane" "$pane" "$clear" "" send "$expected_bytes"
     return
   fi
 
@@ -460,7 +478,7 @@ enqueue() {
   status=0
   agent="$(main_agent_for "$workspace_id" "$label")" || status=$?
   [[ "$status" -eq 0 ]] || exit "$status"
-  create_job "$workspace_id" "$agent" "$label" "$clear" "" "$kind"
+  create_job "$workspace_id" "$agent" "$label" "$clear" "" "$kind" "$expected_bytes"
 }
 
 set_state() {

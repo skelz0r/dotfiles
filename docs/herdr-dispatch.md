@@ -11,7 +11,7 @@ outside the dotfiles; `herdr-dispatch --help` lists every option.
 
 ```
 $ herdr-dispatch version
-herdr-dispatch 1.1.2
+herdr-dispatch 1.2.0
 job-format 2
 protocol 1
 ```
@@ -36,8 +36,8 @@ copy. Both run with `/bin/bash`, never `/bin/sh`.
 
 | Command | Stdin | Stdout | Exit |
 |---|---|---|---|
-| `enqueue --workspace ID [--label LABEL] [--keep-context]` | prompt | job id | 0, 1 herdr unreadable, 2 refused |
-| `enqueue --workspace ID --pane PANE [--keep-context]` | prompt | job id | same |
+| `enqueue --workspace ID [--label LABEL] [--keep-context] [--bytes N]` | prompt | job id | 0, 1 herdr unreadable, 2 refused |
+| `enqueue --workspace ID --pane PANE [--keep-context] [--bytes N]` | prompt | job id | same |
 | `enqueue --workspace ID [--label LABEL] --start` | not read | job id | same |
 | `status` | | TSV, one job per line | 0 |
 | `answer JOB_ID` | answer | nothing | 0, 2 refused |
@@ -45,6 +45,12 @@ copy. Both run with `/bin/bash`, never `/bin/sh`.
 | `version` | | see above | 0 |
 
 - `{{job_id}}` in a prompt is replaced by the job id.
+- `--bytes N` (since 1.2.0) announces the size of the prompt in bytes,
+  before `{{job_id}}` is replaced; another size on stdin is refused with
+  exit 2 and nothing is queued. A caller sending over a connection needs
+  it: `sshd` closes stdin when the connection drops, which reads as the
+  end of the prompt, and its first half would go out. Without it the
+  prompt is taken as it arrives. Refused with `--start`.
 - `--start` queues the start of the -main without prompt: a job of kind
   `start`, behind the jobs already queued for that -main, `sent` once
   the -main runs (started or already there). It sends nothing. Refused

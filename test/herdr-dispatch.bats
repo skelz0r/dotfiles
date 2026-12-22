@@ -332,6 +332,42 @@ idle|Next"
   assert_equal "$(cat "$HERDR_DISPATCH_STATE_DIR/jobs/$job_id/prompt")" "answer with $job_id, again $job_id"
 }
 
+@test "a prompt cut before the size its sender announced is refused, nothing is sent" {
+  add_agent wB:pG wB idle
+  for request in 'Delete the old exports but' ''; do
+    run bash -c "printf '%s' '$request' | '$DISPATCH' enqueue --workspace wB --pane wB:pG --bytes 60"
+    assert_equal "$status|$output" "2|incomplete prompt: ${#request} bytes received, 60 expected"
+  done
+  assert_equal "$(job_states)|$(ls "$HERDR_DISPATCH_STATE_DIR/jobs")|$(prompts_of wB:pG)" "||"
+}
+
+@test "a prompt cut in the middle of a character, without announced size, is refused and leaves nothing behind" {
+  run bash -c "printf 'caf\\303' | LC_ALL=en_US.UTF-8 '$DISPATCH' enqueue --workspace w1 --label '~'"
+  assert_equal "$status|$output" "2|unreadable prompt: invalid text"
+  assert_equal "$(ls "$HERDR_DISPATCH_STATE_DIR/jobs")" ""
+}
+
+@test "a prompt of the announced size, counted in bytes before {{job_id}} is replaced, goes out whole" {
+  add_agent wB:pG wB idle
+  prompt='Décale le café — réponds avec {{job_id}}'
+  size="$(printf '%s' "$prompt" | wc -c | tr -d ' ')"
+  job_id="$(printf '%s' "$prompt" | "$DISPATCH" enqueue --workspace wB --pane wB:pG --keep-context --bytes "$size")"
+  wait_until 15 '[[ "$(job_states)" == "sent " ]]'
+  assert_equal "$(prompts_of wB:pG)" "idle|Décale le café — réponds avec $job_id"
+}
+
+@test "an announced size that is not a number, or given with a start, is refused without a job" {
+  for arguments in '--bytes' '--bytes -1' '--bytes 12k'; do
+    run bash -c "printf 'abc' | '$DISPATCH' enqueue --workspace w1 --label '~' $arguments"
+    assert_equal "$status" "2"
+    assert_contains "$output" "--bytes needs the size of the prompt in bytes"
+  done
+  run bash -c "printf 'abc' | '$DISPATCH' enqueue --workspace w1 --label '~' --bytes 3 --start"
+  assert_equal "$status" "2"
+  assert_contains "$output" "--start reads no prompt: no --bytes"
+  assert_equal "$(job_states)" ""
+}
+
 @test "a Claude that does not start fails the send with the herdr reason" {
   echo pane_not_ready > "$FAKE_HERDR_WORLD/start_error"
   enqueue_main w1 '~' "Cold request"
@@ -727,7 +763,7 @@ idle|From the iPhone"
   printf 'x' | "$DISPATCH" enqueue --workspace wB --pane wB:pG > /dev/null
   run bash -c "'$DISPATCH' status 2> /dev/null"
   assert_equal "$(printf '%s\n' "$output" | awk -F '\t' '{ print NF }')" "7"
-  assert_equal "$("$DISPATCH" version)" "herdr-dispatch 1.1.2
+  assert_equal "$("$DISPATCH" version)" "herdr-dispatch 1.2.0
 job-format 2
 protocol 1"
 }
