@@ -122,6 +122,7 @@ six_active_and_five_low_limits_waiting() {
 }
 
 @test "sessions held by their own low limit let a higher limit behind them start" {
+  export FANOUT_GATE_POLL_SECONDS=1 FANOUT_GATE_PROBE_SECONDS=60
   six_active_and_five_low_limits_waiting
   session high --limit 10
   wait_for "$WORK/high.started"
