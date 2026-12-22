@@ -430,6 +430,62 @@ hold_light() {
   stays_absent "$WORK/b.started"
 }
 
+busy_on_cores() {
+  local cores="$1"
+  shift
+  "$SLOT" run -w 1 -n wide "$@" -- bash -c "for core in \$(seq $cores); do (i=0; while ((i < 200000)); do i=\$((i + 1)); done) & done; wait" 2> /dev/null
+}
+
+wide_until_admitted_above() {
+  local weight="$1" runs=0
+  until busy_on_cores 8 && [[ "$(last_admitted_weight)" -gt "$weight" ]]; do
+    runs=$((runs + 1))
+    [[ "$runs" -lt 12 ]] || { echo "never admitted above $weight after $runs runs:"; history; return 1; }
+  done
+}
+
+@test "a step that uses more than it declared is then admitted by what it really uses" {
+  export CI_SLOT_OBSERVED_MIN_SECONDS=0
+  machine_load 0.50
+  busy_on_cores 8
+  [ "$(last_admitted_weight)" -eq 1 ]
+  wide_until_admitted_above 1
+  "$SLOT" run -w 1 -n wide -- bash -c "touch $WORK/wide.started; until [ -f $WORK/release-a ]; do sleep 0.05; done" 2> /dev/null &
+  wait_for "$WORK/wide.started"
+  hold b 9
+  stays_absent "$WORK/b.started"
+  run "$SLOT" status
+  assert_contains "$output" "[observed, declared 1]"
+  run "$SLOT" status -H
+  [[ "$output" =~ [0-9]+/1\  ]]
+  touch "$WORK/release-a"
+  wait_for "$WORK/b.started"
+}
+
+@test "a step that uses more than the capacity is admitted with the capacity, never above" {
+  export CI_SLOT_OBSERVED_MIN_SECONDS=0
+  machine_load 0.50
+  wide_until_admitted_above 1
+  CI_SLOT_CAPACITY=1 busy_on_cores 8
+  [ "$(last_admitted_weight)" -eq 1 ]
+}
+
+@test "a step run with --declared keeps its declared weight even when it uses more" {
+  export CI_SLOT_OBSERVED_MIN_SECONDS=0
+  machine_load 0.50
+  wide_until_admitted_above 1
+  busy_on_cores 8 --declared
+  [ "$(last_admitted_weight)" -eq 1 ]
+}
+
+@test "a step declared 1 that keeps one core busy stays at 1" {
+  export CI_SLOT_OBSERVED_MIN_SECONDS=0
+  machine_load 0.50
+  local run
+  for run in 1 2 3 4; do busy_on_cores 1; done
+  [ "$(last_admitted_weight)" -eq 1 ]
+}
+
 @test "runs ending on a saturated machine are not learned" {
   export CI_SLOT_OBSERVED_MIN_SECONDS=0
   machine_load 20.00

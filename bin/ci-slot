@@ -128,8 +128,11 @@ and names the step; the room is given back.
 
 A step that already ran successfully 3 times is admitted with the cores
 it really used (CPU time of the command and its descendants over wall
-time, smoothed, plus 25%), never more than its declared weight. Steps
-are remembered per project, name and declared weight, the worktree's
+time, smoothed), below or above its declared weight, never above the
+capacity. Below, 25% is added, up to the declared weight; above, the
+use is rounded to the nearest core, so a step keeping one core busy
+and declared 1 stays at 1. CI_SLOT_WEIGHT stays the declared weight, and
+--declared turns this off. Steps are remembered per project, name and declared weight, the worktree's
 name left out, so the worktrees of a project learn together. Not
 learned: runs shorter than 5 seconds, runs using under 0.1 core (they
 hold the room for work running elsewhere, like simulators), and runs
@@ -646,9 +649,15 @@ read_observed() {
 observed_weight() {
   read_observed
   ((OBSERVED_SAMPLES >= OBSERVED_MIN_SAMPLES)) || { echo "$DECLARED_WEIGHT"; return; }
-  local weight=$(((OBSERVED_CORES_MILLI * OBSERVED_MARGIN_PERCENT / 100 + 999) / 1000))
+  local with_margin=$(((OBSERVED_CORES_MILLI * OBSERVED_MARGIN_PERCENT / 100 + 999) / 1000))
+  local nearest=$(((OBSERVED_CORES_MILLI + 500) / 1000)) weight
+  if ((nearest > DECLARED_WEIGHT)); then
+    weight="$nearest"
+  else
+    weight=$((with_margin < DECLARED_WEIGHT ? with_margin : DECLARED_WEIGHT))
+  fi
   ((weight >= 1)) || weight=1
-  ((weight <= DECLARED_WEIGHT)) || weight="$DECLARED_WEIGHT"
+  ((weight <= CAPACITY)) || weight="$CAPACITY"
   echo "$weight"
 }
 
