@@ -11,7 +11,7 @@ outside the dotfiles; `herdr-dispatch --help` lists every option.
 
 ```
 $ herdr-dispatch version
-herdr-dispatch 1.2.0
+herdr-dispatch 1.3.0
 job-format 2
 protocol 1
 ```
@@ -89,6 +89,12 @@ every queue that has a `queued` or `sending` job and no live runner:
   worse than an announced failure. Already answered by then, it turns
   `sent` instead: the answer proves it arrived. An answer handed in
   later is stored, the job stays `failed`.
+
+A Claude that is not ready within a minute of its start fails the job
+instead of holding the queue (since 1.3.0), and each job behind it gets
+the same minute: `error` names the pane to look at. The trust question
+of the home directory, which Claude asks again at every start, is
+answered yes; for any other folder it is left to the user.
 
 The change shows in a later `status`. Any `enqueue` to the same agent
 restarts its queue the same way, and `start-main` hands over the jobs

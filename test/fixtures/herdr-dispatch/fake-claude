@@ -6,6 +6,18 @@ session="session-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
 printf '%s|%s|%s|%s\n' "$pane" "${CLAUDE_CONFIG_DIR:-}" "$(pwd -P)" "$*" >> "$world/launches"
 sleep "${FAKE_CLAUDE_STARTUP_DELAY:-0.3}"
 mkdir -p "$world/agents/$pane" "$config_dir/sessions"
+if [ -f "$world/asks_for_trust" ]; then
+  echo "${pane%%:*}" > "$world/agents/$pane/workspace_id"
+  echo "$pane" > "$world/agents/$pane/pane_id"
+  pwd -P > "$world/agents/$pane/cwd"
+  echo idle > "$world/agents/$pane/status"
+  sleep 1
+  directory="$(grep -lx "$pane" "$world"/agents/*/pane_id | head -n 1)"
+  directory="$(dirname "$directory")"
+  echo no > "$directory/trust_cursor"
+  echo blocked > "$directory/status"
+  exit 0
+fi
 echo "${pane%%:*}" > "$world/agents/$pane/workspace_id"
 echo "$pane" > "$world/agents/$pane/pane_id"
 echo "$session" > "$world/agents/$pane/session"

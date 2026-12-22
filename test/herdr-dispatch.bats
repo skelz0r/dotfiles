@@ -388,6 +388,57 @@ idle|Next"
 idle|After the trust question"
 }
 
+@test "a -main started in the home directory gets its trust question answered, then its sends in order" {
+  add_workspace w1 1 '~' "$HOME"
+  touch "$FAKE_HERDR_WORLD/asks_for_trust"
+  enqueue_main w1 '~' "First"
+  enqueue_main w1 '~' "Second"
+  wait_until 30 '[[ "$(job_states)" == "sent sent " ]]'
+  assert_equal "$(starts | wc -l | tr -d ' ')" "1"
+  assert_equal "$(prompts_of home-main)" "idle|/clear
+idle|First
+idle|/clear
+idle|Second"
+}
+
+@test "a -main asking to trust another folder fails its send and the next one, until someone answers in its pane" {
+  export HERDR_DISPATCH_START_TIMEOUT_MS=3000
+  mkdir -p "$HOME/work/acme"
+  add_workspace w2 2 acme "$HOME/work/acme"
+  touch "$FAKE_HERDR_WORLD/asks_for_trust"
+  enqueue_main w2 acme "First"
+  enqueue_main w2 acme "Second"
+  wait_until 20 '[[ "$(job_states)" == "failed failed " ]]'
+  assert_equal "$(dispatch_status | cut -f5 | grep -c "asks whether to trust .*/work/acme: answer in pane w2:p2, then send again")" "2"
+  assert_equal "$(prompts_of acme-main)$(cat "$FAKE_HERDR_WORLD/agents/acme-main/keys" 2> /dev/null)" ""
+  "$STUB_DIR/herdr" pane send-keys w2:p2 down enter > /dev/null
+  enqueue_main w2 acme "Third"
+  wait_until 15 '[[ "$(job_states)" == "failed failed sent " ]]'
+  assert_equal "$(prompts_of acme-main)" "idle|/clear
+idle|Third"
+}
+
+@test "a send to a -main already stuck on the trust question of the home directory goes out" {
+  add_agent home-main w1 blocked
+  rm "$FAKE_HERDR_WORLD/agents/home-main/session"
+  echo "$HOME" > "$FAKE_HERDR_WORLD/agents/home-main/cwd"
+  echo no > "$FAKE_HERDR_WORLD/agents/home-main/trust_cursor"
+  enqueue_main w1 '~' "Stuck behind"
+  wait_until 15 '[[ "$(job_states)" == "sent " ]]'
+  assert_equal "$(prompts_of home-main)|$(starts)" "idle|/clear
+idle|Stuck behind|"
+}
+
+@test "start-main announces a -main stuck on a trust question instead of started" {
+  export HERDR_DISPATCH_START_TIMEOUT_MS=3000
+  mkdir -p "$HOME/work/acme"
+  add_workspace w2 2 acme "$HOME/work/acme"
+  touch "$FAKE_HERDR_WORLD/asks_for_trust"
+  run "$DISPATCH" start-main --workspace w2
+  assert_equal "$status" 1
+  assert_contains "$output" "asks whether to trust $HOME/work/acme"
+}
+
 @test "a /clear without effect fails the send, without sending the prompt in the old context" {
   export HERDR_DISPATCH_CLEAR_TIMEOUT_SECONDS=2
   add_agent home-main w1 idle
@@ -763,7 +814,7 @@ idle|From the iPhone"
   printf 'x' | "$DISPATCH" enqueue --workspace wB --pane wB:pG > /dev/null
   run bash -c "'$DISPATCH' status 2> /dev/null"
   assert_equal "$(printf '%s\n' "$output" | awk -F '\t' '{ print NF }')" "7"
-  assert_equal "$("$DISPATCH" version)" "herdr-dispatch 1.2.0
+  assert_equal "$("$DISPATCH" version)" "herdr-dispatch 1.3.0
 job-format 2
 protocol 1"
 }

@@ -76,9 +76,12 @@ agent_object() {
   workspace_id="$(agent_file "$name" workspace_id)"
   cwd="$(agent_file "$name" cwd)"
   name_field=""
+  session="$(agent_file "$name" session)"
+  session_field=""
+  [ -n "$session" ] && session_field="$(printf '"agent_session":{"agent":"%s","kind":"id","source":"herdr:%s","value":"%s"},' "${kind:-claude}" "${kind:-claude}" "$session")"
   [ -n "$herdr_name" ] && name_field="\"name\":\"$herdr_name\","
-  printf '{"agent":"%s","agent_session":{"agent":"%s","kind":"id","source":"herdr:%s","value":"%s"},"agent_status":"%s","completion_seq":12,"cwd":"%s","focused":false,"foreground_cwd":"%s","interactive_ready":true,%s"pane_id":"%s","revision":3,"state_change_seq":12,"tab_id":"%s","terminal_id":"term_fake","terminal_title":"✳ Claude","terminal_title_stripped":"Claude","workspace_id":"%s"}' \
-    "${kind:-claude}" "${kind:-claude}" "${kind:-claude}" "$(agent_file "$name" session)" "$(agent_file "$name" status)" \
+  printf '{"agent":"%s",%s"agent_status":"%s","completion_seq":12,"cwd":"%s","focused":false,"foreground_cwd":"%s","interactive_ready":true,%s"pane_id":"%s","revision":3,"state_change_seq":12,"tab_id":"%s","terminal_id":"term_fake","terminal_title":"✳ Claude","terminal_title_stripped":"Claude","workspace_id":"%s"}' \
+    "${kind:-claude}" "$session_field" "$(agent_file "$name" status)" \
     "${cwd:-/work/project}" "${cwd:-/work/project}" "$name_field" "${pane_id:-$workspace_id:p1}" "$(agent_file "$name" tab_id || printf '%s:t1' "$workspace_id")" "$workspace_id"
 }
 
@@ -252,9 +255,36 @@ case "$command" in
       key="$(positional "$index")"
       printf '%s\n' "$key" >> "$world/agents/$name/keys"
       [ "$key" = "C-c" ] && rm -f "$world/agents/$name/draft"
+      if [ -f "$world/agents/$name/trust_cursor" ]; then
+        case "$key:$(agent_file "$name" trust_cursor)" in
+          down:no) echo yes > "$world/agents/$name/trust_cursor" ;;
+          down:yes) echo no > "$world/agents/$name/trust_cursor" ;;
+          enter:yes)
+            rm -f "$world/agents/$name/trust_cursor"
+            echo "session-trusted" > "$world/agents/$name/session"
+            echo idle > "$world/agents/$name/status"
+            ;;
+          enter:no | esc:* | C-c:*)
+            rm -rf "$world/agents/$name"
+            break
+            ;;
+        esac
+      fi
       index=$((index + 1))
     done
     echo '{"id":"cli:pane:send_keys","result":{"type":"ok"}}'
+    ;;
+  "pane read")
+    parse "--ansi --raw" "--source --lines --format" "$@"
+    require_positionals 1
+    name="$(agent_of_pane "$(positional 1)")" || exit 0
+    cursor="$(agent_file "$name" trust_cursor)"
+    [ -n "$cursor" ] || exit 0
+    no_mark=" "
+    yes_mark=" "
+    [ "$cursor" = yes ] && yes_mark="❯" || no_mark="❯"
+    printf ' Trust this folder?\n %s\n Files here can run code without asking. Learn more\n %s No, exit\n %s Yes, I trust this folder\n enter to confirm · esc to cancel\n Trusting: %s\n' \
+      "$(agent_file "$name" cwd)" "$no_mark" "$yes_mark" "$(agent_file "$name" cwd)"
     ;;
   "tab list")
     parse "" "--workspace" "$@"
