@@ -33,6 +33,7 @@ CLEARING_VERDICTS = ["wrong", "pre-existing"]
 RISK_CATEGORIES = [("alignment", "Alignment"), ("impact", "Impact"), ("verification", "Verification"),
                    ("rollback_cost", "Rollback cost"), ("error_detection", "Error detection")]
 STATE_VERSION = 1
+FINGERPRINT = "verbatim"
 DECISION_MAX_CHARS = 200
 CONFIG_FILE = ".agentic-review.yml"
 LOCAL_CONFIG_FILE = ".agentic-review.local.yml"
@@ -59,8 +60,10 @@ exists, then also in a hidden marker of the comment.
 
 A pass covers the head commit when the per-file patch-ids of
 `git diff <merge-base>..HEAD` equal the ones recorded when the pass
-started: a rebase without conflict keeps the coverage, a fix or a
-conflict resolution makes it stale.
+started: a rebase without conflict keeps the coverage, a fix, a
+conflict resolution or a change of whitespace alone makes it stale.
+Passes recorded when whitespace was ignored are fingerprinted again
+from their own commits; when those are gone, a pass is due.
 
 A finding fixed only partly is recorded with --mitigated: it always
 waits for a human, with the question to settle, a concrete scenario,
@@ -163,6 +166,14 @@ def git(*args, input_text=None, check=True):
     return run(["git", *args], input_text=input_text, check=check).stdout
 
 
+def git_verbatim(*args, input_text=None):
+    result = subprocess.run(["git", *args], capture_output=True,
+                            input=(input_text or "").encode("utf-8", "surrogateescape"))
+    if result.returncode != 0:
+        raise Failure(f"git {' '.join(args[:2])} failed: {result.stderr.decode(errors='replace').strip()}")
+    return result.stdout.decode("utf-8", "surrogateescape")
+
+
 def gh(*args, input_text=None):
     return run(["gh", *args], input_text=input_text).stdout
 
@@ -259,10 +270,32 @@ def state_to_marker(state):
     return f"{STATE_OPEN} {STATE_COMPRESSED}\n{encoded}\n{STATE_CLOSE}"
 
 
+def commit_exists(sha):
+    return run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], check=False).returncode == 0
+
+
+def upgrade_fingerprints(state):
+    upgraded = {}
+    for review in state["passes"]:
+        if review.get("fingerprint") == FINGERPRINT:
+            continue
+        if not (commit_exists(review.get("base")) and commit_exists(review.get("head"))):
+            continue
+        former_digest = pass_digest(review)
+        review.pop("digest", None)
+        review["files"] = file_patch_ids(review["base"], review["head"])
+        review["fingerprint"] = FINGERPRINT
+        upgraded[former_digest] = files_digest(review["files"])
+    risk = state.get("risk")
+    if risk and risk.get("digest") in upgraded:
+        risk["digest"] = upgraded[risk["digest"]]
+    return state
+
+
 def load_state(args):
     state = load_local_state()
     if state is not None:
-        return state
+        return upgrade_fingerprints(state)
     pull = find_pull_request(getattr(args, "pr", None))
     if pull:
         login = current_login()
@@ -271,7 +304,7 @@ def load_state(args):
             body = gh("api", f"repos/{pull['repo']}/issues/comments/{comment['id']}", "--jq", ".body")
             remote = state_from_body(body)
             if remote:
-                return remote
+                return upgrade_fingerprints(remote)
     return empty_state()
 
 
@@ -301,7 +334,7 @@ def resolve_base(args, pull=None):
 
 def split_diff(diff):
     chunks = []
-    for line in diff.splitlines(keepends=True):
+    for line in re.split(r"(?<=\n)", diff):
         if line.startswith("diff --git "):
             chunks.append([line])
         elif chunks:
@@ -316,15 +349,15 @@ def chunk_path(chunk):
 
 def fallback_id(chunk):
     stable = "\n".join(line for line in chunk.splitlines() if not line.startswith("@@"))
-    return hashlib.sha1(stable.encode()).hexdigest()
+    return hashlib.sha1(stable.encode("utf-8", "surrogateescape")).hexdigest()
 
 
 def file_patch_ids(base, head):
-    diff = git("diff", "--no-color", "--no-ext-diff", "-M", base, head)
+    diff = git_verbatim("diff", "--no-color", "--no-ext-diff", "-M", base, head)
     chunks = split_diff(diff)
     feed = "".join(f"commit {index:040x}\n{chunk}" for index, chunk in enumerate(chunks))
     computed = {}
-    for line in git("patch-id", "--stable", input_text=feed).splitlines():
+    for line in git_verbatim("patch-id", "--verbatim", input_text=feed).splitlines():
         patch_id, index = line.split()
         computed[int(index, 16)] = patch_id
     return {chunk_path(chunk): computed.get(index, fallback_id(chunk))[:12]
@@ -408,6 +441,7 @@ def command_start(args):
         "head": head,
         "base": base,
         "files": file_patch_ids(base, head),
+        "fingerprint": FINGERPRINT,
     }
     if args.advisory:
         review["advisory"] = True

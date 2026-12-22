@@ -251,7 +251,8 @@ Record as you go, never reconstruct afterwards:
 ```
 
 - `start` right before running Codex: it snapshots the diff the pass reads (per-file patch-ids of
-  `git diff <merge-base>..HEAD`), so commit first.
+  `git diff <merge-base>..HEAD`), so commit first. Whitespace counts: a commit that only reindents
+  makes a pass due.
 - In thorough mode, one `start` for all the runs, then `agentic-review runs <n>` with the number of
   runs made (the last, empty one included), and `--run <k>` on each `finding` from the run that
   raised it first. The pass table shows "Codex, xhigh, 3 runs" and the fixed findings "Codex 1,

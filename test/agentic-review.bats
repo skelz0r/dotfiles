@@ -129,6 +129,87 @@ review_branch() {
   assert_contains "$(cat "$STUB_DIR/comment.md")" "| Not reviewed |"
 }
 
+review_guarded_grant() {
+  printf 'def promote(user):\n    if user.admin:\n        audit(user)\n        grant(user)\n' > roles.py
+  git add roles.py && git commit -qm "Add promote"
+  agentic_review start --reviewer Codex --effort xhigh --scope "whole branch" > /dev/null
+}
+
+move_grant_out_of_the_guard() {
+  printf 'def promote(user):\n    if user.admin:\n        audit(user)\n    grant(user)\n' > roles.py
+  git commit -qam "Dedent"
+}
+
+record_as_before_whitespace_counted() {
+  python3 - "$(git rev-parse --absolute-git-dir)/agentic-review/feature.json" "$@" << 'PYTHON'
+import hashlib, json, subprocess, sys
+path, *overrides = sys.argv[1:]
+state = json.load(open(path))
+review = state["passes"][-1]
+del review["fingerprint"]
+for name in review["files"]:
+    diff = subprocess.run(["git", "diff", review["base"], review["head"], "--", name], capture_output=True).stdout
+    review["files"][name] = subprocess.run(["git", "patch-id", "--stable"], input=diff, capture_output=True).stdout.decode()[:12]
+if "risk" in state:
+    state["risk"]["digest"] = hashlib.sha1(json.dumps(review["files"], sort_keys=True).encode()).hexdigest()[:16]
+review.update(override.split("=", 1) for override in overrides)
+json.dump(state, open(path, "w"))
+PYTHON
+}
+
+@test "an indentation changed after the last pass leaves a pass due and keeps an agent from merging" {
+  review_guarded_grant
+  move_grant_out_of_the_guard
+
+  run agentic_review gate
+  assert_equal "$status" 1
+  assert_not_contains "$output" "can be merged without a human"
+
+  run agentic_review publish
+  assert_contains "$(status_calls)" "state=pending"
+  assert_contains "$(status_calls)" "description=Stale: 1 file unreviewed, a pass is due."
+}
+
+@test "line endings changed after the last pass leave a pass due" {
+  printf '#!/bin/sh\necho ok\n' > run.sh
+  git add run.sh && git commit -qm "Add run"
+  agentic_review start --reviewer Codex --scope "whole branch" > /dev/null
+  printf '#!/bin/sh\r\necho ok\r\n' > run.sh
+  git commit -qam "Change line endings"
+
+  run agentic_review publish
+  assert_contains "$(status_calls)" "state=pending"
+}
+
+@test "a pass recorded when whitespace was ignored still covers the code it read, with its merge risk" {
+  review_guarded_grant
+  agentic_review risk > /dev/null
+  record_as_before_whitespace_counted
+
+  run agentic_review publish
+  assert_equal "$status" 0
+  assert_contains "$(status_calls)" "state=success"
+  assert_not_contains "$(cat "$STUB_DIR/comment.md")" "before the last changes"
+}
+
+@test "a pass recorded when whitespace was ignored does not cover an indentation changed since" {
+  review_guarded_grant
+  record_as_before_whitespace_counted
+  move_grant_out_of_the_guard
+
+  run agentic_review publish
+  assert_contains "$(status_calls)" "state=pending"
+}
+
+@test "a pass recorded when whitespace was ignored is due again once its commits are gone" {
+  review_guarded_grant
+  record_as_before_whitespace_counted head=0123456789012345678901234567890123456789
+
+  run agentic_review publish
+  assert_equal "$status" 0
+  assert_contains "$(status_calls)" "state=pending"
+}
+
 @test "a confirmation pass on the fixes covers the branch again" {
   review_branch
   sed -i.bak 's/^6$/six/' a.txt && rm a.txt.bak
