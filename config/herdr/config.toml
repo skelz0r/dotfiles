@@ -71,3 +71,11 @@ command = "htop"
 description = "htop"
 width = "90%"
 height = "85%"
+
+[[keys.command]]
+key = "prefix+q"
+type = "popup"
+command = "$HOME/dotfiles/bin/machine-load popup"
+description = "charge de la machine : fanout-gate et ci-slot"
+width = "95%"
+height = "85%"

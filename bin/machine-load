@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+#
+# machine-load - Show at a glance what the agents do to this machine:
+# the sessions of fanout-gate next to the CI steps of ci-slot
+#
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REFRESH_SECONDS="${MACHINE_LOAD_REFRESH_SECONDS:-5}"
+SIDE_BY_SIDE_COLUMNS=150
+MIN_HALF_ROWS=8
+
+BLUE=$'\033[1;34m'
+DIM=$'\033[2m'
+RED=$'\033[0;31m'
+NC=$'\033[0m'
+
+usage() {
+  cat << USAGE
+Usage: $(basename "$0") [COMMAND]
+
+Show the load of the machine in two halves: the sessions of fanout-gate
+and the CI steps of ci-slot, each with what its next start waits for,
+side by side from $SIDE_BY_SIDE_COLUMNS columns, else stacked.
+Read-only: nothing is started, stopped nor reordered.
+
+Commands:
+  popup   Redraw every ${REFRESH_SECONDS}s, fitted to the terminal; q or Esc
+          closes it (default in a terminal; prefix+q in herdr)
+  show    Print it once, in full (default through a pipe)
+
+Options:
+  -h, --help   Show this help message
+
+Environment:
+  MACHINE_LOAD_REFRESH_SECONDS   Seconds between two refreshes (default: 5)
+USAGE
+}
+
+half() {
+  local tool="$1" rows="$2" output
+  local -a options=(status -H)
+  ((rows == 0)) || options+=(--rows "$rows")
+  echo "${BLUE}── $tool ──${NC}"
+  if output="$("$SCRIPT_DIR/$tool" "${options[@]}" 2>&1)"; then
+    printf '%s\n' "$output"
+  else
+    printf '%s\n' "${RED}$tool status failed:${NC} $output"
+  fi
+}
+
+frame_stacked() {
+  local rows="$1" half_rows sessions steps line
+  half_rows=$(((rows - 3) / 2))
+  ((half_rows >= MIN_HALF_ROWS)) || half_rows="$MIN_HALF_ROWS"
+  steps="$(half ci-slot "$half_rows")"
+  half_rows=$((rows - 2 - $(printf '%s\n' "$steps" | wc -l)))
+  ((half_rows >= MIN_HALF_ROWS)) || half_rows="$MIN_HALF_ROWS"
+  sessions="$(half fanout-gate "$half_rows")"
+  while IFS= read -r line; do
+    printf '%s\033[K\r\n' "$line"
+  done < <(printf '%s\n\n%s\n' "$sessions" "$steps" | head -n "$rows")
+}
+
+frame_side_by_side() {
+  local rows="$1" middle="$2" index left right
+  local -a sessions=() steps=()
+  while IFS= read -r left; do sessions+=("$left"); done < <(half fanout-gate "$((rows - 1))")
+  while IFS= read -r right; do steps+=("$right"); done < <(half ci-slot "$((rows - 1))")
+  for ((index = 0; index < rows; index++)); do
+    printf '%s\033[K\033[%dG%s\033[K%s│%s %s\r\n' "${sessions[$index]:-}" "$middle" "$NC" "$DIM" "$NC" "${steps[$index]:-}"
+  done
+}
+
+draw() {
+  local rows columns frame
+  read -r rows columns < <(stty size 2> /dev/null || echo "40 120")
+  if ((columns >= SIDE_BY_SIDE_COLUMNS)); then
+    frame="$(frame_side_by_side "$((rows - 1))" "$((columns * 45 / 100))")"
+  else
+    frame="$(frame_stacked "$((rows - 1))")"
+  fi
+  printf '\033[H%s\r\n%s\033[K\033[J' "${frame%$'\r'}" "${DIM}$(date +%H:%M:%S), every ${REFRESH_SECONDS}s, q to close${NC}"
+}
+
+popup() {
+  local key
+  export CLICOLOR_FORCE=1
+  trap 'printf "\033[?7h\033[?25h\033[?1049l"' EXIT
+  printf '\033[?1049h\033[?25l\033[?7lReading fanout-gate and ci-slot...'
+  while true; do
+    draw
+    if read -rsn1 -t "$REFRESH_SECONDS" key; then
+      case "$key" in
+        q | Q | $'\033') return 0 ;;
+      esac
+    fi
+  done
+}
+
+show() {
+  [[ -t 1 ]] || { BLUE="" DIM="" RED="" NC=""; }
+  [[ ! -t 1 ]] || export CLICOLOR_FORCE=1
+  half fanout-gate 0
+  echo
+  half ci-slot 0
+}
+
+main() {
+  local command="${1:-}"
+  if [[ -z "$command" ]]; then
+    if [[ -t 0 && -t 1 ]]; then command=popup; else command=show; fi
+  fi
+  case "$command" in
+    popup) popup ;;
+    show) show ;;
+    -h | --help) usage ;;
+    *) usage >&2; exit 2 ;;
+  esac
+}
+
+main "$@"
