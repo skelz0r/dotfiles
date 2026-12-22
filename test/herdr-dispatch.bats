@@ -74,6 +74,10 @@ job_states() {
   dispatch_status | cut -f4 | tr '\n' ' '
 }
 
+stored_states() {
+  cat "$HERDR_DISPATCH_STATE_DIR"/jobs/*/state
+}
+
 wait_until() {
   local deadline=$((SECONDS + $1))
   shift
@@ -381,7 +385,7 @@ idle|Bump the dependencies"
   mkdir -p "$HERDR_DISPATCH_STATE_DIR/locks/home-main"
   echo "$dead_pid" > "$HERDR_DISPATCH_STATE_DIR/locks/home-main/pid"
   enqueue_main w1 '~' "After the crash"
-  wait_until 15 '[[ "$(job_states)" == "sent " ]]'
+  wait_until 15 '[[ "$(stored_states)" == "sent" ]]'
   assert_equal "$(prompts_of home-main | tail -n 1)" "idle|After the crash"
 }
 
@@ -390,11 +394,138 @@ idle|Bump the dependencies"
   mkdir -p "$HERDR_DISPATCH_STATE_DIR/locks/home-main"
   enqueue_main w1 '~' "Behind a starting runner"
   sleep 2
-  assert_equal "$(job_states)|$(prompts_of home-main)" "queued |"
+  assert_equal "$(stored_states)|$(prompts_of home-main)" "queued|"
   touch -t "$(date -v-2M +%Y%m%d%H%M)" "$HERDR_DISPATCH_STATE_DIR/locks/home-main"
-  wait_until 15 '[[ "$(job_states)" == "sent " ]]'
+  wait_until 15 '[[ "$(stored_states)" == "sent" ]]'
   assert_equal "$(prompts_of home-main)" "idle|/clear
 idle|Behind a starting runner"
+}
+
+kill_runner_of() {
+  kill -9 "$(cat "$HERDR_DISPATCH_STATE_DIR/locks/$1/pid")"
+}
+
+age_lock_of() {
+  touch -t "$(date -v-2H +%Y%m%d%H%M)" "$HERDR_DISPATCH_STATE_DIR/locks/$1/pid"
+}
+
+@test "a queued send whose runner died goes out once the status is read, without another send" {
+  add_agent home-main w1 working
+  enqueue_main w1 '~' "Before the reboot"
+  wait_until 10 '[[ -f "$HERDR_DISPATCH_STATE_DIR/locks/home-main/pid" ]]'
+  kill_runner_of home-main
+  set_status home-main idle
+  sleep 1
+  assert_equal "$(prompts_of home-main)" ""
+  wait_until 15 '[[ "$(job_states)" == "sent " ]]'
+  assert_equal "$(prompts_of home-main)" "idle|/clear
+idle|Before the reboot"
+}
+
+@test "a queued send goes out after a reboot that gave the pid of its runner to another process" {
+  add_agent home-main w1 working
+  enqueue_main w1 '~' "Before the reboot"
+  wait_until 10 '[[ -f "$HERDR_DISPATCH_STATE_DIR/locks/home-main/pid" ]]'
+  kill_runner_of home-main
+  echo "$$" > "$HERDR_DISPATCH_STATE_DIR/locks/home-main/pid"
+  age_lock_of home-main
+  set_status home-main idle
+  wait_until 15 '[[ "$(job_states)" == "sent " ]]'
+  assert_equal "$(prompts_of home-main | tail -n 1)" "idle|Before the reboot"
+}
+
+@test "a send whose runner died while sending is announced failed, never sent again, and frees the queue" {
+  add_agent home-main w1 idle
+  touch "$FAKE_HERDR_WORLD/agents/home-main/ignores_clear"
+  enqueue_main w1 '~' "Maybe received"
+  wait_until 10 '[[ "$(job_states)" == "sending " && -n "$(prompts_of home-main)" ]]'
+  kill_runner_of home-main
+  rm "$FAKE_HERDR_WORLD/agents/home-main/ignores_clear"
+  wait_until 10 '[[ "$(job_states)" == "failed " ]]'
+  assert_equal "$(dispatch_status | cut -f5)" "interrupted while sending: Claude may already have received this request, check before sending it again"
+  enqueue_main w1 '~' "Next"
+  wait_until 30 '[[ "$(job_states)" == "failed sent " ]]'
+  assert_equal "$(prompts_of home-main | grep -v /clear)" "idle|Next"
+}
+
+@test "an interrupted send that Claude answered did arrive: it counts as sent and keeps its answer" {
+  export FAKE_HERDR_DETECTION_DELAY=6
+  add_agent home-main w1 idle
+  job_id="$(printf 'Question' | "$DISPATCH" enqueue --workspace w1 --label '~')"
+  wait_until 15 '[[ "$(prompts_of home-main | tail -n 1)" == "idle|Question" ]]'
+  kill_runner_of home-main
+  printf 'Yes.\n' | "$DISPATCH" answer "$job_id"
+  wait_until 15 '[[ "$(job_states)" == "sent " ]]'
+  assert_equal "$(dispatch_status | cut -f5,6)|$("$DISPATCH" read-answer "$job_id")" "	answered|Yes."
+}
+
+@test "the send after an interrupted one leaves Claude the time to start on it" {
+  export FAKE_HERDR_DETECTION_DELAY=6
+  add_agent home-main w1 idle
+  enqueue_main w1 '~' "Interrupted"
+  wait_until 15 '[[ "$(prompts_of home-main | tail -n 1)" == "idle|Interrupted" ]]'
+  kill_runner_of home-main
+  enqueue_main w1 '~' "Next"
+  wait_until 40 '[[ "$(job_states)" == "failed sent " ]]'
+  assert_equal "$(prompts_of home-main | grep -c '^busy' || true)" "0"
+}
+
+@test "a queued send waits for herdr after a reboot instead of failing without it" {
+  add_agent home-main w1 working
+  enqueue_main w1 '~' "Before the reboot"
+  wait_until 10 '[[ -f "$HERDR_DISPATCH_STATE_DIR/locks/home-main/pid" ]]'
+  kill_runner_of home-main
+  mv "$STUB_DIR/herdr" "$STUB_DIR/herdr-ready"
+  printf '#!/bin/sh\nexit 1\n' > "$STUB_DIR/herdr"
+  chmod +x "$STUB_DIR/herdr"
+  dispatch_status > /dev/null
+  sleep 2
+  assert_equal "$(job_states)" "queued "
+  mv "$STUB_DIR/herdr-ready" "$STUB_DIR/herdr"
+  set_status home-main idle
+  wait_until 15 '[[ "$(job_states)" == "sent " ]]'
+  assert_equal "$(prompts_of home-main | tail -n 1)" "idle|Before the reboot"
+}
+
+@test "reading the status during a send leaves it to its runner" {
+  export HERDR_DISPATCH_SETTLE_SECONDS=1
+  add_agent home-main w1 idle
+  enqueue_main w1 '~' "Only once"
+  wait_until 10 '[[ "$(job_states)" == "sending " ]]'
+  for _ in $(seq 5); do dispatch_status >> "$BATS_TEST_TMPDIR/seen" & polls+=($!); done
+  for poll in "${polls[@]}"; do wait "$poll"; done
+  assert_equal "$(cut -f4,5 "$BATS_TEST_TMPDIR/seen" | sort | uniq -c | tr -s ' ')" " 5 sending	"
+  wait_until 20 '[[ "$(job_states)" == "sent " ]]'
+  assert_equal "$(dispatch_status | cut -f5)|$(prompts_of home-main)" "|idle|/clear
+idle|Only once"
+}
+
+@test "many statuses read at once after a crash restart a single runner" {
+  add_agent home-main w1 working
+  enqueue_main w1 '~' "Only once"
+  wait_until 10 '[[ -f "$HERDR_DISPATCH_STATE_DIR/locks/home-main/pid" ]]'
+  kill_runner_of home-main
+  set_status home-main idle
+  for _ in $(seq 20); do dispatch_status > /dev/null & polls+=($!); done
+  for poll in "${polls[@]}"; do wait "$poll"; done
+  wait_until 20 '[[ "$(job_states)" == "sent " ]]'
+  sleep 1
+  assert_equal "$(dispatch_status | cut -f5)|$(prompts_of home-main)" "|idle|/clear
+idle|Only once"
+}
+
+@test "a send made while start-main starts the -main goes out once it runs" {
+  add_workspace wH 6 'Acme'
+  echo agent_not_ready > "$FAKE_HERDR_WORLD/start_error"
+  "$DISPATCH" start-main --workspace wH > "$BATS_TEST_TMPDIR/started" &
+  wait_until 10 '[[ -f "$FAKE_HERDR_WORLD/launches" ]]'
+  enqueue_main wH Acme "During the start"
+  sleep 1
+  wait_until 10 '! pgrep -f "$BATS_TEST_TMPDIR/bin/herdr-dispatch run acme-main" > /dev/null'
+  set_status acme-main idle
+  wait $!
+  assert_equal "$(cat "$BATS_TEST_TMPDIR/started")" "started acme-main"
+  wait_until 15 '[[ "$(prompts_of acme-main | tail -n 1)" == "idle|During the start" ]]'
 }
 
 @test "sent jobs are forgotten after an hour, failures after a day" {
@@ -596,7 +727,7 @@ idle|From the iPhone"
   printf 'x' | "$DISPATCH" enqueue --workspace wB --pane wB:pG > /dev/null
   run bash -c "'$DISPATCH' status 2> /dev/null"
   assert_equal "$(printf '%s\n' "$output" | awk -F '\t' '{ print NF }')" "7"
-  assert_equal "$("$DISPATCH" version)" "herdr-dispatch 1.1.1
+  assert_equal "$("$DISPATCH" version)" "herdr-dispatch 1.1.2
 job-format 2
 protocol 1"
 }

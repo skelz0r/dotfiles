@@ -11,7 +11,7 @@ outside the dotfiles; `herdr-dispatch --help` lists every option.
 
 ```
 $ herdr-dispatch version
-herdr-dispatch 1.1.1
+herdr-dispatch 1.1.2
 job-format 2
 protocol 1
 ```
@@ -70,10 +70,32 @@ end:
 6. `answered`: `answered` once `answer` ran, empty otherwise
 7. `kind`: `send` or `start`
 
+A queue only advances through its runner, a detached process that dies
+with a reboot. `status` restarts, in the background, the runner of
+every queue that has a `queued` or `sending` job and no live runner:
+
+- a `queued` job then goes out, even long after its `enqueue`. While
+  herdr does not answer, just after a reboot for instance, it stays
+  `queued`;
+- a job left `sending` turns `failed` with "interrupted while sending:
+  Claude may already have received this request, check before sending
+  it again". It is never sent again by itself: a request run twice is
+  worse than an announced failure. Already answered by then, it turns
+  `sent` instead: the answer proves it arrived. An answer handed in
+  later is stored, the job stays `failed`.
+
+The change shows in a later `status`. Any `enqueue` to the same agent
+restarts its queue the same way, and `start-main` hands over the jobs
+queued while it was starting the -main. A send in progress is never
+touched: only the holder of the lock of the agent changes its jobs.
+
 ## State folder
 
 `$HERDR_DISPATCH_STATE_DIR`, default `~/.local/state/herdr-dispatch`.
 
+- `locks/<agent>/pid`: the runner of that queue. It is abandoned when
+  that process is gone, or started after the lock was taken (its pid
+  was given to another process, after a reboot for instance).
 - `jobs/<job_id>/` holds, as stable files: `agent`, `workspace_id`,
   `label`, `kind`, `state`, `prompt`, `answer` (once answered).
 - Retention: a sent job is removed an hour after it was sent, a failed

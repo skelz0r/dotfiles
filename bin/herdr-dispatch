@@ -15,7 +15,7 @@ PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.bin:$HOME/.local/bin:$HOME/.
 export PATH
 unset CDPATH
 
-VERSION="1.1.1"
+VERSION="1.1.2"
 JOB_FORMAT=2
 SEND_JOB_FORMAT=1
 PROTOCOL=1
@@ -37,6 +37,9 @@ SETTLE_SECONDS="${HERDR_DISPATCH_SETTLE_SECONDS:-1}"
 PROMPT_START_TIMEOUT_MS=10000
 STALLED_PROMPT_GRACE_MS=30000
 PIDLESS_LOCK_STALE_MINUTES=1
+PID_REUSE_SLACK_SECONDS=30
+MAX_ATTEMPTS_WITHOUT_LOCK=25
+INTERRUPTED_SEND_ERROR="interrupted while sending: Claude may already have received this request, check before sending it again"
 START_TIMEOUT_MS="${HERDR_DISPATCH_START_TIMEOUT_MS:-60000}"
 DCLAUDE="${HERDR_DISPATCH_DCLAUDE:-$(dirname "$SELF")/dclaude}"
 [[ -x "$DCLAUDE" ]] || DCLAUDE="$(command -v dclaude || true)"
@@ -69,7 +72,9 @@ Commands:
   run AGENT|PANE_ID          Process a queue (started detached by enqueue)
   status                     List jobs as TSV: job_id, workspace_id, agent,
                              state (queued|sending|sent|failed), error,
-                             answered ("answered" or empty), kind (send|start)
+                             answered ("answered" or empty), kind (send|start).
+                             Restarts the queues whose runner died: queued jobs
+                             go out, a job left sending fails, never sent again
   answer JOB_ID              Store the answer read on stdin (a one-line
                              summary, a blank line, the answer in markdown),
                              then run the answered hook
@@ -467,25 +472,54 @@ fail_job() {
   set_state "$1" failed
 }
 
-acquire_lock() {
+started_after_lock() {
+  local started
+  started="$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2> /dev/null)" || return 1
+  perl -MTime::Local=timegm -e '
+    my ($started, $lock_file, $slack) = @ARGV;
+    my $locked_at = (stat $lock_file)[9] or exit 1;
+    my ($month, $day, $time, $year) = (split " ", $started)[1 .. 4];
+    my %months; @months{qw(Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec)} = 0 .. 11;
+    exit(timegm(reverse(split /:/, $time), $day, $months{$month}, $year) > $locked_at + $slack ? 0 : 1);
+  ' "$started" "$2" "$PID_REUSE_SLACK_SECONDS" 2> /dev/null
+}
+
+lock_is_abandoned() {
   local lock="$LOCKS_DIR/$1" holder
+  holder="$(cat "$lock/pid" 2> /dev/null || true)"
+  if [[ -n "$holder" ]]; then
+    ! kill -0 "$holder" 2> /dev/null || started_after_lock "$holder" "$lock/pid"
+    return
+  fi
+  [[ -n "$(find "$lock" -maxdepth 0 -mmin +"$PIDLESS_LOCK_STALE_MINUTES" 2> /dev/null)" ]]
+}
+
+remove_abandoned_lock() {
+  (
+    exec 9> "$STATE_DIR/takeover"
+    perl -MFcntl=:flock -e 'open(my $takeover, ">&=", 9) or exit 1; flock($takeover, LOCK_EX) or exit 1' || exit 1
+    ! lock_is_abandoned "$1" || rm -rf "${LOCKS_DIR:?}/$1"
+  )
+}
+
+acquire_lock() {
+  local lock="$LOCKS_DIR/$1" attempts_without_lock=0
   mkdir -p "$LOCKS_DIR"
   while :; do
     if mkdir "$lock" 2> /dev/null; then
-      echo $$ > "$lock/pid"
-      return 0
+      echo $$ > "$lock/pid" && return 0
+      rm -rf "$lock"
+      return 1
     fi
-    holder="$(cat "$lock/pid" 2> /dev/null || true)"
-    if [[ -n "$holder" ]]; then
-      ! kill -0 "$holder" 2> /dev/null || return 1
-      break
+    if lock_is_abandoned "$1"; then
+      remove_abandoned_lock "$1" || return 1
+      continue
     fi
-    [[ -z "$(find "$lock" -maxdepth 0 -mmin +"$PIDLESS_LOCK_STALE_MINUTES" 2> /dev/null)" ]] || break
+    [[ -z "$(cat "$lock/pid" 2> /dev/null || true)" ]] || return 1
+    [[ -d "$lock" ]] || attempts_without_lock=$((attempts_without_lock + 1))
+    [[ "$attempts_without_lock" -lt "$MAX_ATTEMPTS_WITHOUT_LOCK" ]] || return 1
     sleep 0.2
   done
-  rm -rf "$lock"
-  mkdir "$lock" 2> /dev/null || return 1
-  echo $$ > "$lock/pid"
 }
 
 release_lock() {
@@ -503,6 +537,51 @@ next_job_for() {
     return 0
   done
   return 1
+}
+
+settle_interrupted_sends() {
+  local job_dir interrupted=false
+  for job_dir in "$JOBS_DIR"/*; do
+    [[ "$(cat "$job_dir/agent" 2> /dev/null || true)" == "$1" ]] || continue
+    [[ "$(cat "$job_dir/state" 2> /dev/null || true)" == "sending" ]] || continue
+    interrupted=true
+    if [[ -f "$job_dir/answer" ]]; then
+      set_state "$job_dir" sent
+    else
+      fail_job "$job_dir" "$INTERRUPTED_SEND_ERROR"
+    fi
+  done
+  ! $interrupted || herdr agent wait "$1" --until working --until blocked --timeout "$PROMPT_START_TIMEOUT_MS" > /dev/null 2>&1 || true
+}
+
+agents_with_pending_jobs() {
+  local job_dir
+  for job_dir in "$JOBS_DIR"/*; do
+    case "$job_dir" in *.tmp) continue ;; esac
+    case "$(cat "$job_dir/state" 2> /dev/null || true)" in
+      queued|sending) printf '%s\n' "$(cat "$job_dir/agent" 2> /dev/null || true)" ;;
+    esac
+  done | sort -u
+}
+
+agents_without_runner() {
+  local agent queue_lock
+  agents_with_pending_jobs | while read -r agent; do
+    valid_queue_target "$agent" || continue
+    queue_lock="$(lock_name "$agent")"
+    if [[ ! -d "$LOCKS_DIR/$queue_lock" ]] || lock_is_abandoned "$queue_lock"; then
+      printf '%s\n' "$agent"
+    fi
+  done
+}
+
+restart_dead_runners() {
+  local agents agent
+  agents="$(agents_without_runner)"
+  [[ -n "$agents" ]] && herdr agent list > /dev/null 2>&1 || return 0
+  for agent in $agents; do
+    launch_runner "$agent"
+  done
 }
 
 agent_field() {
@@ -724,7 +803,7 @@ process_job() {
 remove_jobs_in_state() {
   local state="$1" minutes="$2" state_file
   find "$JOBS_DIR" -mindepth 2 -maxdepth 2 -name state -mmin +"$minutes" -exec grep -lx "$state" {} + 2> /dev/null | while read -r state_file; do
-    [[ "$state" != "sent" || ! -f "$(dirname "$state_file")/answer" ]] || continue
+    [[ ! -f "$(dirname "$state_file")/answer" ]] || continue
     rm -rf "$(dirname "$state_file")"
   done || true
 }
@@ -748,6 +827,7 @@ run_queue() {
   valid_queue_target "$agent" || refuse "invalid agent name: $agent"
   queue_lock="$(lock_name "$agent")"
   while acquire_lock "$queue_lock"; do
+    settle_interrupted_sends "$agent"
     while job_dir="$(next_job_for "$agent")"; do
       process_job "$job_dir" || true
     done
@@ -762,12 +842,14 @@ one_utf8_line() {
 }
 
 print_status() {
-  local job_dir error answered
+  local job_dir state error answered
   prune_jobs
   [[ -d "$JOBS_DIR" ]] || return 0
+  restart_dead_runners
   for job_dir in "$JOBS_DIR"/*; do
     [[ -d "$job_dir" ]] || continue
     case "$job_dir" in *.tmp) continue ;; esac
+    state="$(cat "$job_dir/state" 2> /dev/null || true)"
     error=""
     [[ ! -f "$job_dir/error" ]] || error="$(one_utf8_line < "$job_dir/error")"
     answered=""
@@ -776,7 +858,7 @@ print_status() {
       "$(basename "$job_dir")" \
       "$(cat "$job_dir/workspace_id" 2> /dev/null || true)" \
       "$(cat "$job_dir/agent" 2> /dev/null || true)" \
-      "$(cat "$job_dir/state" 2> /dev/null || true)" \
+      "$state" \
       "$error" \
       "$answered" \
       "$(cat "$job_dir/kind" 2> /dev/null || echo send)"
@@ -844,6 +926,7 @@ start_main() {
   status=0
   start_agent "$job_dir" "$workspace_id" "$agent" "$label" || status=$?
   release_lock "$queue_lock"
+  ! next_job_for "$agent" > /dev/null || launch_runner "$agent"
   error="$(cat "$job_dir/error" 2> /dev/null || true)"
   rm -rf "$job_dir"
   [[ "$status" -eq 0 ]] || { echo "${error:-start of $agent failed}"; exit 1; }
