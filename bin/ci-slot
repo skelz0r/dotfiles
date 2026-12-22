@@ -58,7 +58,12 @@ Commands:
   status [--human]              Print the capacity, the running steps and
                                 the waiting ones; --human (-H) for a
                                 person: durations in minutes, worktrees
-                                instead of paths, queue positions
+                                instead of paths, queue positions, what
+                                the next start waits for and the time
+                                left, from the median of the last runs
+                                of the step. --rows N fits it in N lines:
+                                neighbours of the queue from one worktree
+                                grouped, the rest cut
   capacity                      Print the capacity
 
 Options of run:
@@ -164,6 +169,7 @@ Environment:
   CI_SLOT_PRIORITY     Default class of run (default: normal)
   CI_SLOT_AGING        Wait after which a step moves up one class
                        (default: 10m, 0 for never)
+  CLICOLOR_FORCE=1     Keep the colors of status -H through a pipe
   CI_SLOT_KILL_GRACE_SECONDS
                        Wait between TERM and KILL (default: 10)
 
@@ -232,16 +238,25 @@ max_load() {
   echo "${CI_SLOT_MAX_LOAD:-$(cpu_count)}"
 }
 
-load_1min() {
-  local load=""
+load_averages() {
+  local loads=""
   if [[ -r /proc/loadavg ]]; then
-    read -r load _ < /proc/loadavg
+    read -r loads < /proc/loadavg
   else
-    load="$(sysctl -n vm.loadavg)"
-    load="${load//[\{\}]/}"
-    read -r load _ <<< "$load"
+    loads="$(sysctl -n vm.loadavg)"
+    loads="${loads//[\{\}]/}"
   fi
+  echo "$loads"
+}
+
+load_1min() {
+  local load
+  read -r load _ <<< "$(load_averages)"
   echo "$load"
+}
+
+load_trend() {
+  load_averages | awk '{ print ($1 < $2 ? "falling" : "rising") }'
 }
 
 machine_saturated() {
@@ -1015,56 +1030,235 @@ human_place() {
   fi
 }
 
-human_section() {
-  local title="$1" dir="$2" numbered="$3" now entry width=4 index
-  local -a cores=() elapsed=() classes=() names=() places=()
-  now="$(date +%s)"
-  for entry in "$dir"/*; do
-    [[ -f "$entry" ]] || continue
+USUAL_RUNS_READ=3000
+USUAL_RUNS_KEPT=9
+
+usual_durations() {
+  local files file
+  command -v jq > /dev/null || return 0
+  files="$(printf '%s\n' "$STATE_DIR"/history-*.jsonl | tail -n 2)"
+  while IFS= read -r file; do
+    [[ ! -f "$file" ]] || cat "$file"
+  done <<< "$files" | tail -n "$USUAL_RUNS_READ" | jq -Rrn --argjson kept "$USUAL_RUNS_KEPT" '
+    reduce (inputs | fromjson? | select(.status == 0 and .wall_ms != null)) as $run ({};
+      .["\($run.project)|\($run.step)"] |= ((. // []) + [$run.wall_ms])[-$kept:])
+    | to_entries[] | "\(.value | sort | .[length / 2 | floor] / 1000 | floor)|\(.key)"' 2> /dev/null || true
+}
+
+usual_seconds() {
+  local place="$1" line
+  WORKTREE=""
+  PROJECT="${place##*/}"
+  if [[ "$ENTRY_CWD" == */worktrees/* ]]; then
+    PROJECT="${place%%/*}"
+    WORKTREE="${place##*/}"
+  fi
+  NAME="$ENTRY_NAME"
+  step_of_name
+  while IFS= read -r line; do
+    [[ "${line#*|}" != "$PROJECT|$STEP" ]] || { echo "${line%%|*}"; return 0; }
+  done <<< "$USUAL_DURATIONS"
+}
+
+read_running() {
+  local entry elapsed usual left place
+  RUNNING=() RUNNING_WEIGHT=0
+  for entry in "$HOLDERS_DIR"/*; do
     load_entry "$entry" && alive "$ENTRY_PID" || continue
-    if [[ -z "$ENTRY_DECLARED" || "$ENTRY_DECLARED" == "$ENTRY_WEIGHT" ]]; then
-      cores+=("$ENTRY_WEIGHT")
+    RUNNING_WEIGHT=$((RUNNING_WEIGHT + ENTRY_WEIGHT))
+    elapsed=$((NOW - ${ENTRY_SINCE:-$NOW}))
+    place="$(human_place "$ENTRY_CWD")"
+    usual="$(usual_seconds "$place")"
+    left="?"
+    [[ -z "$usual" ]] || left=$((usual > elapsed ? usual - elapsed : 0))
+    RUNNING+=("$ENTRY_WEIGHT"$'\t'"$(human_cores)"$'\t'"$elapsed"$'\t'"$left"$'\t'"$(priority_of_ticket "$entry")"$'\t'"$ENTRY_NAME"$'\t'"$place")
+  done
+}
+
+read_queue() {
+  local entry
+  QUEUED=()
+  for entry in "$QUEUE_DIR"/*; do
+    load_entry "$entry" && alive "$ENTRY_PID" || continue
+    QUEUED+=("$ENTRY_WEIGHT"$'\t'"$(human_cores)"$'\t'"$((NOW - ${ENTRY_SINCE:-$NOW}))"$'\t'"$(priority_of_ticket "$entry")"$'\t'"$ENTRY_NAME"$'\t'"$(human_place "$ENTRY_CWD")")
+  done
+}
+
+human_cores() {
+  if [[ -z "$ENTRY_DECLARED" || "$ENTRY_DECLARED" == "$ENTRY_WEIGHT" ]]; then
+    echo "$ENTRY_WEIGHT"
+  else
+    echo "$ENTRY_WEIGHT/$ENTRY_DECLARED"
+  fi
+}
+
+human_left() {
+  case "$1" in
+    "?") echo "?" ;;
+    0) echo "late" ;;
+    *) echo "~$(human_duration "$1")" ;;
+  esac
+}
+
+room_expected() {
+  local missing="$1" line weight left name freed=0 _
+  while IFS=$'\t' read -r left weight name; do
+    freed=$((freed + weight))
+    ((freed >= missing)) || continue
+    [[ "$left" != 999999 ]] || break
+    if ((left == 0)); then
+      echo "  any moment: when $name ends, past its usual time"
     else
-      cores+=("$ENTRY_WEIGHT/$ENTRY_DECLARED")
+      echo "  in ~$(human_duration "$left"): when $name ends"
     fi
-    elapsed+=("$(human_duration "$((now - ${ENTRY_SINCE:-$now}))")")
-    classes+=("$(priority_of_ticket "$entry")")
-    names+=("$ENTRY_NAME")
-    places+=("$(human_place "$ENTRY_CWD")")
-    ((${#ENTRY_NAME} <= width)) || width="${#ENTRY_NAME}"
+    return 0
+  done < <(for line in "${RUNNING[@]}"; do
+    IFS=$'\t' read -r weight _ _ left _ name _ <<< "$line"
+    [[ "$left" != "?" ]] || left=999999
+    printf '%s\t%s\t%s\n' "$left" "$weight" "$name"
+  done | sort -n)
+  echo "  no estimate for the steps running"
+}
+
+print_next_start() {
+  local weight name missing free=$((HUMAN_CAPACITY - RUNNING_WEIGHT)) guarded=false _
+  ((RUNNING_WEIGHT * LOAD_GUARD_FLOOR_DIVISOR < HUMAN_CAPACITY)) || ! load_too_high || guarded=true
+  ((${#QUEUED[@]} > 0)) || { echo "Nothing waiting"; return 0; }
+  IFS=$'\t' read -r weight _ _ _ name _ <<< "${QUEUED[0]}"
+  missing=$((weight - free))
+  if [[ "$guarded" == true ]]; then
+    echo "${YELLOW}Blocked by the load: nothing starts until it drops to $(max_load)${NC}"
+    echo "  load $(load_1min) and $(load_trend), $free cores are free"
+  fi
+  if ((missing > 0)); then
+    echo "${YELLOW}Next: $name needs $missing more free cores ($weight, $free free)${NC}"
+    room_expected "$missing"
+  elif [[ "$guarded" == true ]]; then
+    echo "Next: $name, its cores are free ($weight of $free)"
+  else
+    echo "${GREEN}Next: $name starts now${NC}"
+  fi
+}
+
+print_summary() {
+  echo "${BOLD}$RUNNING_WEIGHT/$HUMAN_CAPACITY cores in use${NC}, load $(load_1min) (max $(max_load)), ${#QUEUED[@]} waiting"
+  print_next_start
+}
+
+print_running() {
+  local shown="$1" index cores elapsed left class name place width=4 _
+  for index in "${!RUNNING[@]}"; do
+    IFS=$'\t' read -r _ _ _ _ _ name _ <<< "${RUNNING[$index]}"
+    ((${#name} <= width)) || width="${#name}"
   done
   echo
-  echo -e "${BOLD}$title (${#names[@]})${NC}"
-  ((${#names[@]} > 0)) || { echo "  none"; return 0; }
-  printf "${DIM}%s%5s  %8s  %-6s  %-${width}s  %s${NC}\n" "$([[ "$numbered" == true ]] && echo "   # " || echo "  ")" cores for class step worktree
-  for index in "${!names[@]}"; do
-    [[ "$numbered" != true ]] || printf '%4s ' "$((index + 1))"
-    [[ "$numbered" == true ]] || printf '  '
-    printf "%5s  %8s  %-6s  %-${width}s  ${DIM}%s${NC}\n" "${cores[$index]}" "${elapsed[$index]}" \
-      "${classes[$index]}" "${names[$index]}" "${places[$index]}"
+  echo "${BOLD}Running (${#RUNNING[@]})${NC}"
+  ((${#RUNNING[@]} > 0)) || { echo "  none"; return 0; }
+  printf "%s  %5s  %8s  %8s  %-6s  %-${width}s  %s%s\n" "$DIM" cores for left class step worktree "$NC"
+  for ((index = 0; index < shown; index++)); do
+    IFS=$'\t' read -r _ cores elapsed left class name place <<< "${RUNNING[$index]}"
+    printf "  %5s  %8s  %8s  %-6s  %-${width}s  %s%s%s\n" "$cores" "$(human_duration "$elapsed")" \
+      "$(human_left "$left")" "$class" "$name" "$DIM" "$place" "$NC"
   done
+  ((shown == ${#RUNNING[@]})) || echo "  ${DIM}+$((${#RUNNING[@]} - shown)) more${NC}"
+}
+
+group_neighbours() {
+  local line index=0 weight cores waited class name place last_key="" steps=0 total=0 first=0 oldest=0 label="" _
+  GROUPS_QUEUED=()
+  for line in ${QUEUED[@]+"${QUEUED[@]}"} $'0\t0\t0\t\t\t'; do
+    index=$((index + 1))
+    IFS=$'\t' read -r weight cores waited class name place <<< "$line"
+    if [[ "$class|$place" == "$last_key" ]]; then
+      steps=$((steps + 1)) total=$((total + weight)) label="$steps steps"
+      ((waited <= oldest)) || oldest="$waited"
+      continue
+    fi
+    ((steps == 0)) || GROUPS_QUEUED+=("$first"$'\t'"$total"$'\t'"$oldest"$'\t'"${last_key%%|*}"$'\t'"$label"$'\t'"${last_key#*|}"$'\t'"$steps")
+    last_key="$class|$place" steps=1 total="$weight" first="$index" oldest="$waited" label="$name"
+  done
+}
+
+list_queue_one_by_one() {
+  local line index=0 cores waited class name place _
+  GROUPS_QUEUED=()
+  for line in ${QUEUED[@]+"${QUEUED[@]}"}; do
+    index=$((index + 1))
+    IFS=$'\t' read -r _ cores waited class name place <<< "$line"
+    GROUPS_QUEUED+=("$index"$'\t'"$cores"$'\t'"$waited"$'\t'"$class"$'\t'"$name"$'\t'"$place"$'\t'1)
+  done
+}
+
+print_queue() {
+  local shown="$1" index first cores waited class name place steps listed=0 width=4 _
+  for ((index = 0; index < shown; index++)); do
+    IFS=$'\t' read -r _ _ _ _ name _ <<< "${GROUPS_QUEUED[$index]}"
+    ((${#name} <= width)) || width="${#name}"
+  done
+  echo
+  echo "${BOLD}Waiting, in queue order (${#QUEUED[@]})${NC}"
+  ((${#QUEUED[@]} > 0)) || { echo "  none"; return 0; }
+  printf "%s   #  %5s  %8s  %-6s  %-${width}s  %s%s\n" "$DIM" cores for class step worktree "$NC"
+  for ((index = 0; index < shown; index++)); do
+    IFS=$'\t' read -r first cores waited class name place steps <<< "${GROUPS_QUEUED[$index]}"
+    printf "%4s  %5s  %8s  %-6s  %-${width}s  %s%s%s\n" "$first" "$cores" "$(human_duration "$waited")" \
+      "$class" "$name" "$DIM" "$place" "$NC"
+    listed=$((listed + steps))
+  done
+  ((listed == ${#QUEUED[@]})) || echo "  ${DIM}+$((${#QUEUED[@]} - listed)) more${NC}"
+}
+
+fit_lists() {
+  local rows="$1" room waiting_floor=3
+  RUNNING_SHOWN="${#RUNNING[@]}" QUEUE_SHOWN="${#GROUPS_QUEUED[@]}"
+  ((rows > 0)) || return 0
+  room=$((rows - $(print_summary | wc -l) - 6))
+  ((RUNNING_SHOWN + QUEUE_SHOWN > room)) || return 0
+  room=$((room - 2))
+  ((waiting_floor <= QUEUE_SHOWN)) || waiting_floor="$QUEUE_SHOWN"
+  ((RUNNING_SHOWN <= room - waiting_floor)) || RUNNING_SHOWN=$((room - waiting_floor))
+  ((RUNNING_SHOWN >= 1 || ${#RUNNING[@]} == 0)) || RUNNING_SHOWN=1
+  ((QUEUE_SHOWN <= room - RUNNING_SHOWN)) || QUEUE_SHOWN=$((room - RUNNING_SHOWN))
+  ((QUEUE_SHOWN >= 1 || ${#GROUPS_QUEUED[@]} == 0)) || QUEUE_SHOWN=1
+}
+
+use_human_colors() {
+  if [[ -t 1 || "${CLICOLOR_FORCE:-0}" != 0 ]]; then
+    GREEN=$'\033[0;32m' YELLOW=$'\033[1;33m' BOLD=$'\033[1m' DIM=$'\033[2m' NC=$'\033[0m'
+  else
+    GREEN="" YELLOW="" BOLD="" DIM="" NC=""
+  fi
 }
 
 human_status() {
-  local load limit verdict=""
-  [[ -t 1 ]] || { BOLD="" DIM="" NC=""; YELLOW=""; }
-  load="$(load_1min)"
-  limit="$(max_load)"
-  ! load_too_high || verdict="  ${YELLOW}load above max: nothing new starts${NC}"
-  list_live_entries "$HOLDERS_DIR"
-  echo -e "${BOLD}$LISTED_WEIGHT/$(capacity) cores in use${NC}, load $load (max $limit)$verdict"
-  human_section "Running" "$HOLDERS_DIR" false
-  human_section "Waiting, in queue order" "$QUEUE_DIR" true
+  local rows="$1"
+  use_human_colors
+  NOW="$(date +%s)"
+  HUMAN_CAPACITY="$(capacity)"
+  USUAL_DURATIONS="$(usual_durations)"
+  read_running
+  read_queue
+  if ((rows > 0)); then group_neighbours; else list_queue_one_by_one; fi
+  fit_lists "$rows"
+  print_summary
+  print_running "$RUNNING_SHOWN"
+  print_queue "$QUEUE_SHOWN"
+  ((rows == 0)) || return 0
   echo
-  echo -e "${DIM}cores a/b: admitted with a learned from past runs, b declared${NC}"
+  echo "${DIM}cores a/b: admitted with a learned from past runs, b declared${NC}"
 }
 
 status_command() {
-  case "${1:-}" in
-    -H | --human) human_status; return ;;
-    "") ;;
-    *) die_usage "Unknown option of status: $1" ;;
-  esac
+  local human=false rows=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -H | --human) human=true; shift ;;
+      --rows) [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || die_usage "--rows needs a positive integer"; rows="$2"; shift 2 ;;
+      *) die_usage "Unknown option of status: $1" ;;
+    esac
+  done
+  [[ "$human" == true || "$rows" == 0 ]] || die_usage "--rows goes with --human"
+  [[ "$human" == false ]] || { human_status "$rows"; return; }
   local running running_weight
   list_live_entries "$HOLDERS_DIR"
   running="$LISTED_LINES"

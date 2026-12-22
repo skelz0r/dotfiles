@@ -8,6 +8,7 @@
 load helpers
 
 setup() {
+  ORIGINAL_PATH="$PATH"
   setup_sandbox
   export CI_SLOT_STATE_DIR="$BATS_TEST_TMPDIR/state"
   export CI_SLOT_CAPACITY=10
@@ -597,4 +598,45 @@ wait_for_gone() {
   history_shows '"tests":3'
   history | grep -q '"status":143'
   [ "$(history | wc -l)" -eq 1 ]
+}
+
+@test "status -H tells a queue blocked by the load from one short of cores" {
+  hold a 6
+  wait_for "$WORK/a.started"
+  hold b 2
+  wait_for "$WORK/b.started"
+  hold c 5
+  queued c
+  run "$SLOT" status -H
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "Next: c needs 3 more free cores"
+  assert_not_contains "$output" "Blocked by the load"
+  CI_SLOT_MAX_LOAD=0.0001 run "$SLOT" status -H
+  assert_contains "$output" "Blocked by the load"
+}
+
+@test "status -H estimates the time left from the past runs of the step" {
+  mkdir -p "$CI_SLOT_STATE_DIR" "$WORK/project"
+  cd "$WORK/project"
+  printf '{"project":"project","step":"a","status":0,"wall_ms":600000}\n' > "$CI_SLOT_STATE_DIR/history-2026-01.jsonl"
+  hold a 8
+  wait_for "$WORK/a.started"
+  hold b 5
+  queued b
+  ln -sf "$(PATH="$ORIGINAL_PATH" command -v jq)" "$STUB_DIR/jq"
+  run "$SLOT" status -H
+  [[ "$output" =~ in\ ~(9m[0-9]+s|10m00s):\ when\ a\ ends ]]
+}
+
+@test "status -H --rows groups the neighbours of one worktree and fits the height" {
+  local name
+  hold a 10
+  wait_for "$WORK/a.started"
+  for name in b c d; do
+    hold "$name" 2
+    queued "$name"
+  done
+  run "$SLOT" status -H --rows 14
+  [ "${#lines[@]}" -le 14 ]
+  assert_contains "$output" "3 steps"
 }
