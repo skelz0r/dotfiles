@@ -6,6 +6,7 @@ PREPARE="$REPO_ROOT/agents/skills/upload-assets/scripts/prepare.sh"
 
 setup() {
   local python3
+  REAL_EXIFTOOL="$(command -v exiftool)"
   python3="$(command -v python3)"
   setup_sandbox
   export PATH="$PATH:$(dirname "$python3")"
@@ -98,4 +99,59 @@ sha256_of() {
   run prepare --protect docs
   assert_equal "$status" 0
   assert_contains "$output" "files to upload (0)"
+}
+
+use_real_exiftool() {
+  stub exiftool "exec \"$REAL_EXIFTOOL\" \"\$@\""
+}
+
+metadata_of() {
+  "$REAL_EXIFTOOL" -ee -s "$1"
+}
+
+@test "a video is published without its GPS position nor its device, and keeps its rotation" {
+  use_real_exiftool
+  local extension stage
+  for extension in mov mp4 m4v 3gp MOV; do
+    mkdir -p "$SRC/$extension-files"
+    cp "$REPO_ROOT/test/fixtures/videos/clip.mov" "$SRC/$extension-files/clip.$extension"
+    "$REAL_EXIFTOOL" -q -overwrite_original -Keys:Make=Acme -Keys:GPSCoordinates="1.5, 2.5, 0" \
+      -UserData:GPSCoordinates="1.5, 2.5, 0" "$SRC/$extension-files/clip.$extension"
+    assert_contains "$(metadata_of "$SRC/$extension-files/clip.$extension")" "GPSPosition"
+  done
+
+  run prepare demo "$SRC"
+  assert_equal "$status" 0
+  stage="$(stage_of "$output")"
+  for extension in mov mp4 m4v 3gp MOV; do
+    metadata="$(metadata_of "$stage/$extension-files/clip.$extension")"
+    assert_not_contains "$metadata" "GPS"
+    assert_not_contains "$metadata" "Acme"
+    assert_contains "$metadata" "$(metadata_of "$REPO_ROOT/test/fixtures/videos/clip.mov" | grep '^Rotation')"
+  done
+}
+
+@test "a video whose GPS track cannot be removed is refused" {
+  use_real_exiftool
+  cp "$REPO_ROOT/test/fixtures/videos/gps-track.mp4" "$SRC/flight.mp4"
+
+  run prepare demo "$SRC"
+  assert_equal "$status" 2
+  assert_contains "$output" "GPS metadata still present"
+  assert_contains "$output" "flight.mp4"
+}
+
+@test "a video format that cannot be cleaned is refused with a position, accepted without" {
+  use_real_exiftool
+  cp "$REPO_ROOT/test/fixtures/videos/located.mkv" "$SRC/located.mkv"
+
+  run prepare demo "$SRC"
+  assert_equal "$status" 2
+  assert_contains "$output" "GPS metadata still present"
+  assert_contains "$output" "located.mkv"
+
+  rm "$SRC/located.mkv"
+  cp "$REPO_ROOT/test/fixtures/videos/plain.mkv" "$SRC/plain.mkv"
+  run prepare demo "$SRC"
+  assert_equal "$status" 0
 }

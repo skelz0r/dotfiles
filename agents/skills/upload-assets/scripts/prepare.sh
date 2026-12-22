@@ -5,6 +5,9 @@ shopt -s nocasematch
 source "$(dirname "$0")/common.sh"
 
 IMAGE_EXTENSIONS=(jpg jpeg png gif webp heic heif avif tif tiff)
+CLEANABLE_VIDEO_EXTENSIONS=(mov mp4 m4v qt 3gp 3g2)
+READ_ONLY_VIDEO_EXTENSIONS=(mkv webm avi mts m2ts)
+POSITION_TAGS=(GPSLatitude GPSLongitude GPSPosition GPSCoordinates LocationInformation Lat HomeLat Matroska:Location)
 USAGE="usage: prepare.sh [-o|--only PATTERN]... [-x|--except PATTERN]... [--protect | --public] FOLDER [SOURCE...]\n(sources are optional only with --protect or --public, to change the access alone)"
 
 only_patterns=()
@@ -129,18 +132,26 @@ done
 
 local_files=$(cd "$stage" && find . -type f | sed 's|^\./||' | sort)
 
-extension_args=()
-for extension in "${IMAGE_EXTENSIONS[@]}"; do
-  extension_args+=(-ext "$extension")
+cleaned_args=()
+for extension in "${IMAGE_EXTENSIONS[@]}" "${CLEANABLE_VIDEO_EXTENSIONS[@]}"; do
+  cleaned_args+=(-ext "$extension")
 done
 
+checked_args=("${cleaned_args[@]}")
+for extension in "${READ_ONLY_VIDEO_EXTENSIONS[@]}"; do
+  checked_args+=(-ext "$extension")
+done
+
+has_position=$(printf ' or $%s' "${POSITION_TAGS[@]}")
+has_position="${has_position# or }"
+
 exif_summary=$(exiftool -r -overwrite_original -all= -tagsfromfile @ -icc_profile -orientation \
-  "${extension_args[@]}" "$stage" 2>&1) ||
+  "${cleaned_args[@]}" "$stage" 2>&1) ||
   die "exiftool failed, staging dir kept at $stage:\n$exif_summary"
 
-remaining_gps=$(exiftool -r -q -q -if '$GPSLatitude or $GPSPosition' -p '$Directory/$FileName' \
-  "${extension_args[@]}" "$stage" 2>/dev/null || true)
-[ -z "$remaining_gps" ] || die "GPS metadata still present, staging dir kept at $stage:\n$remaining_gps"
+remaining_gps=$(exiftool -r -q -q -ee -if "$has_position" -p '$Directory/$FileName' \
+  "${checked_args[@]}" "$stage" 2>/dev/null || true)
+[ -z "$remaining_gps" ] || die "GPS metadata still present, staging dir kept at $stage:\n$remaining_gps\nfor a video, retry with a copy limited to picture and sound:\n  ffmpeg -i <video> -map 0:v -map 0:a? -c copy -map_metadata -1 <copy>"
 
 remote_files=$(ssh "$REMOTE" "cd '$REMOTE_ROOT/$folder' 2>/dev/null && find . -type f ! -path '*/.*' | sed 's|^\./||' | sort" || true)
 overwrites=$(comm -12 <(printf '%s\n' "$local_files") <(printf '%s\n' "$remote_files"))

@@ -23,7 +23,7 @@ Deleting an upload because a protected folder "looked public" from here
 was a mistake once.
 
 Wraps `upload-assets` (dotfiles `bin/upload-assets`) with a staging step that
-strips image metadata and detects overwrites. Scripts below live in this
+strips image and video metadata and detects overwrites. Scripts below live in this
 skill's base directory. To build an HTML page to publish here, see the
 `static-page` skill.
 
@@ -110,7 +110,8 @@ old one at once.
 ```
 
 Copies the selected files into a temporary staging dir (originals untouched),
-strips EXIF/XMP/IPTC from images (keeps ICC profile and orientation), refuses
+strips EXIF/XMP/IPTC from images (keeps ICC profile and orientation) and the
+metadata of MOV, MP4, M4V, QT, 3GP and 3G2 videos (keeps the rotation), refuses
 if GPS data remains, then compares with the server. Prints the staging dir,
 the access the folder will have, files to upload, files that will be overwritten, remote files left untouched,
 hidden entries skipped, and **broken local links**: `href`/`src` in uploaded
@@ -182,6 +183,11 @@ files: entry points plus a count.
 - Upload never deletes: remote files absent locally stay on the server.
   Remove them only when explicitly asked:
   `ssh deploy@apps 'rm /var/www/assets/<folder>/<file>'`.
+- `exiftool` cannot rewrite MKV, WebM, AVI, MTS and M2TS videos, nor remove
+  the GPS track a drone or an action camera writes along the picture: those
+  videos are refused when a position is found, with the `ffmpeg` command
+  that makes a clean copy. Without a position they are published with
+  their other metadata (software, device). Other video formats are not checked.
 - PDF and office documents keep their metadata (author, software...).
 - The link check only reads `href`/`src` attributes in HTML: CSS `url()`,
   `srcset` and links built by JavaScript are not checked. Absolute links
