@@ -20,7 +20,7 @@ setup() {
   WORK="$BATS_TEST_TMPDIR/work"
   mkdir -p "$WORK"
   ln -s "$jq_path" "$STUB_DIR/jq"
-  stub herdr "pane=\"\$3\"; state=\"\$(cat \"$WORK/agent-\$pane\" 2> /dev/null || echo working)\"; printf '{\"result\":{\"pane\":{\"agent_status\":\"%s\"}}}\n' \"\$state\""
+  stub herdr "if [[ \"\$2\" == list ]]; then cat \"$WORK/panes.json\" 2> /dev/null; exit 0; fi; pane=\"\$3\"; state=\"\$(cat \"$WORK/agent-\$pane\" 2> /dev/null || echo working)\"; printf '{\"result\":{\"pane\":{\"agent_status\":\"%s\"}}}\n' \"\$state\""
   stub ci-slot "cat \"$WORK/ci-slot-status\" 2> /dev/null || true"
 }
 
@@ -275,4 +275,108 @@ main_checkout_with_worktree() {
   run "$GATE" run --bogus -- true
   [ "$status" -eq 2 ]
   assert_contains "$output" "unknown option"
+}
+
+panes() {
+  local entry list=""
+  for entry in "$@"; do
+    echo "${entry#*=}" > "$WORK/agent-pane-${entry%%=*}"
+    list+="${list:+,}{\"pane_id\":\"pane-${entry%%=*}\",\"agent_status\":\"${entry#*=}\"}"
+  done
+  printf '{"result":{"panes":[%s]}}\n' "$list" > "$WORK/panes.json"
+}
+
+@test "status keeps its format for the scripts that read it" {
+  session a --limit 1
+  wait_for "$WORK/a.started"
+  session b --limit 1
+  queued b
+  run "$GATE" status
+  [ "$status" -eq 0 ]
+  [ "${#lines[@]}" -eq 5 ]
+  assert_equal "${lines[0]}" "active: 1"
+  assert_equal "${lines[1]}" "sessions:"
+  [[ "${lines[2]}" =~ ^\ +[0-9]+s\ \ pid\ [0-9]+\ +limit\ 1\ \ \ a$ ]]
+  assert_equal "${lines[3]}" "waiting:"
+  [[ "${lines[4]}" =~ ^\ +[0-9]+s\ \ pid\ [0-9]+\ +limit\ 1\ \ \ b\ \ \[starts\ below\ 1\ active\]$ ]]
+}
+
+@test "status -H says how many slots must free before the next start" {
+  local name
+  for name in a b c; do
+    session "$name" --limit 3
+    wait_for "$WORK/$name.started"
+  done
+  session d --limit 2
+  queued d
+  run "$GATE" status -H
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "3 sessions active"
+  assert_contains "$output" "Full: 2 slots must free before d starts"
+}
+
+@test "status -H lists the waiting sessions in the order they will start, not of arrival" {
+  session a --limit 4
+  wait_for "$WORK/a.started"
+  session b --limit 4
+  wait_for "$WORK/b.started"
+  session low --limit 1
+  queued low
+  session high --limit 2
+  queued high
+  run "$GATE" status -H
+  assert_contains "$output" "before high starts"
+  [[ "$output" == *"after 1 freed"*high*"after 3 freed"*low* ]]
+}
+
+@test "status -H tells a working session from one that handed back and one that needs the user" {
+  local name
+  export FANOUT_GATE_PROBE_SECONDS=60
+  for name in a b c; do
+    session "$name"
+    wait_for "$WORK/$name.started"
+  done
+  panes a=working b=done c=blocked
+  run "$GATE" status -H
+  [[ "$output" =~ working\ +[0-9]+s\ +\<\ [0-9hms]+\ \ a ]]
+  [[ "$output" =~ handed\ back\ +[0-9]+s\ +[45]m[0-9]+s\ \ b ]]
+  [[ "$output" =~ needs\ you\ +[0-9]+s\ +[45]m[0-9]+s\ \ c ]]
+}
+
+@test "status -H shows a session whose turn ended during its CI as in CI" {
+  session a
+  wait_for "$WORK/a.started"
+  panes a=idle
+  echo "    3     34s  pid 1       bulk   rspec  ($WORK/wt-a)" > "$WORK/ci-slot-status"
+  run "$GATE" status -H
+  assert_contains "$output" "1 in CI"
+}
+
+@test "status -H keeps a session that gave its slot back apart from the active ones" {
+  export FANOUT_GATE_IDLE_GRACE=1
+  session a --limit 1
+  wait_for "$WORK/a.started"
+  panes a=idle
+  session b --limit 1
+  wait_for "$WORK/b.started"
+  run "$GATE" status -H
+  assert_contains "$output" "Holding a slot (1)"
+  assert_contains "$output" "Slot given back (1)"
+  assert_contains "$output" "handed back  a"
+}
+
+@test "status -H --rows cuts long lists and says how many are left out" {
+  local index
+  export FANOUT_GATE_POLL_SECONDS=5 FANOUT_GATE_PROBE_SECONDS=60
+  session a --limit 1
+  wait_for "$WORK/a.started"
+  for index in 1 2 3 4 5 6 7 8; do
+    session "w$index" --limit 1
+  done
+  for index in 1 2 3 4 5 6 7 8; do
+    queued "w$index"
+  done
+  run "$GATE" status -H --rows 14
+  [ "${#lines[@]}" -le 14 ]
+  [[ "$output" =~ \+[0-9]\ more ]]
 }

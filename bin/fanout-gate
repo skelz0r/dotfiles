@@ -50,6 +50,14 @@ Commands:
   status                        Print the limit, the active sessions and
                                 the waiting ones, marked "starts below N
                                 active" when their own limit holds them
+  status --human [--rows N]     The same for a person (-H): what the next
+                                start waits for, who works, handed back
+                                or needs you, when each slot frees at
+                                the latest, and the waiting ones in the
+                                order they will start. --rows cuts the
+                                lists to fit N lines and checks for idle
+                                sessions in the background, for a caller
+                                that redraws (machine-load)
 
 Options of run:
   -n, --name NAME       Label shown by status (default: COMMAND)
@@ -78,11 +86,13 @@ A session waiting on the user never blocks the batch.
 Environment:
   FANOUT_GATE_LIMIT, FANOUT_GATE_IDLE_GRACE, FANOUT_GATE_MAX_HOLD
   FANOUT_GATE_STATE_DIR   State (default: ~/.local/state/fanout-gate)
+  CLICOLOR_FORCE=1        Keep the colors of status -H through a pipe
 
 Examples:
   fanout-gate run -n cve-rails -- bash /tmp/start-cve-rails.sh
   FANOUT_GATE_LIMIT=4 fanout-gate run -- bash launcher.sh
   fanout-gate status
+  fanout-gate status -H
 EOF
 }
 
@@ -369,9 +379,288 @@ print_section() {
   done
 }
 
+human_duration() {
+  local seconds="$1"
+  if ((seconds >= 3600)); then
+    printf '%dh%02dm' "$((seconds / 3600))" "$((seconds % 3600 / 60))"
+  elif ((seconds >= 60)); then
+    printf '%dm%02ds' "$((seconds / 60))" "$((seconds % 60))"
+  else
+    printf '%ds' "$seconds"
+  fi
+}
+
+pane_states() {
+  command -v herdr > /dev/null || return 0
+  herdr pane list 2> /dev/null | jq -r '.result.panes[]? | "\(.pane_id)=\(.agent_status)"' 2> /dev/null || true
+}
+
+state_of_pane() {
+  local pane="$1" line
+  [[ -n "$pane" ]] || return 0
+  while IFS= read -r line; do
+    [[ "${line%=*}" != "$pane" ]] || { echo "${line##*=}"; return 0; }
+  done <<< "$PANE_STATES"
+}
+
+session_cwds() {
+  local entry pids=""
+  for entry in "$HOLDERS_DIR"/*; do
+    load_entry "$entry" 2> /dev/null || continue
+    pids+="${pids:+,}$ENTRY_PID"
+  done
+  [[ -n "$pids" ]] || return 0
+  lsof -a -p "$pids" -d cwd -Fpn 2> /dev/null | awk '/^p/ { pid = substr($0, 2) } /^n/ { print pid "=" substr($0, 2) }' || true
+}
+
+running_ci() {
+  local line
+  if [[ "$CI_DIRS_READ" == false ]]; then
+    CI_DIRS="$(ci_slot_dirs | sort -u)"
+    SESSION_CWDS="$(session_cwds)"
+    CI_DIRS_READ=true
+  fi
+  [[ -n "$CI_DIRS" ]] || return 1
+  while IFS= read -r line; do
+    [[ "${line%%=*}" != "$1" ]] || { uses_ci_slot "${line#*=}" "$CI_DIRS"; return; }
+  done <<< "$SESSION_CWDS"
+  return 1
+}
+
+read_activity() {
+  local state pid="$ENTRY_PID"
+  state="$(state_of_pane "$ENTRY_PANE")"
+  case "$state" in
+    working) ACTIVITY="working" ;;
+    idle | done | blocked)
+      ACTIVITY="handed back"
+      [[ "$state" != blocked ]] || ACTIVITY="needs you"
+      [[ -n "$ENTRY_IDLE_SINCE" ]] || ! running_ci "$pid" || ACTIVITY="in CI"
+      ;;
+    *) ACTIVITY="unknown" ;;
+  esac
+}
+
+seconds_until_free() {
+  local left idle_left
+  left=$((MAX_HOLD - (NOW - ENTRY_SINCE)))
+  if [[ "$ACTIVITY" == "handed back" || "$ACTIVITY" == "needs you" ]]; then
+    idle_left=$((IDLE_GRACE - (NOW - ${ENTRY_IDLE_SINCE:-$NOW})))
+    ((idle_left >= left)) || left="$idle_left"
+  fi
+  ((left >= 0)) || left=0
+  echo "$left"
+}
+
+read_sessions() {
+  local entry held_lines=""
+  HELD=() RELEASED_WORKING="" RELEASED_NEEDS_YOU="" RELEASED_BACK="" RELEASED_COUNT=0
+  for entry in "$HOLDERS_DIR"/*; do
+    load_entry "$entry" 2> /dev/null || continue
+    alive "$ENTRY_PID" || continue
+    read_activity
+    if [[ -z "$ENTRY_RELEASED" ]]; then
+      held_lines+="$(seconds_until_free)"$'\t'"$((NOW - ENTRY_SINCE))"$'\t'"$ACTIVITY"$'\t'"$ENTRY_NAME"$'\n'
+      continue
+    fi
+    RELEASED_COUNT=$((RELEASED_COUNT + 1))
+    case "$ACTIVITY" in
+      "needs you") RELEASED_NEEDS_YOU+="${RELEASED_NEEDS_YOU:+, }$ENTRY_NAME" ;;
+      "handed back") RELEASED_BACK+="${RELEASED_BACK:+, }$ENTRY_NAME" ;;
+      *) RELEASED_WORKING+="${RELEASED_WORKING:+, }$ENTRY_NAME" ;;
+    esac
+  done
+  [[ -n "$held_lines" ]] || return 0
+  while IFS= read -r entry; do
+    HELD+=("$entry")
+  done < <(printf '%s' "$held_lines" | sort -n)
+}
+
+read_waiting_in_start_order() {
+  local entry index picked best projected="${#HELD[@]}" freed=0
+  local -a limits=() lines=()
+  WAITING=()
+  for entry in "$QUEUE_DIR"/*; do
+    load_entry "$entry" 2> /dev/null || continue
+    alive "$ENTRY_PID" || continue
+    limits+=("${ENTRY_LIMIT:-$DEFAULT_LIMIT}")
+    lines+=("$((NOW - ENTRY_SINCE))"$'\t'"${ENTRY_LIMIT:-$DEFAULT_LIMIT}"$'\t'"$ENTRY_NAME")
+  done
+  while ((${#WAITING[@]} < ${#lines[@]})); do
+    picked="" best=0
+    for index in "${!limits[@]}"; do
+      ((limits[index] <= best)) || best="${limits[$index]}"
+      [[ -n "$picked" ]] || ((limits[index] <= projected)) || picked="$index"
+    done
+    if [[ -z "$picked" ]]; then
+      freed=$((freed + projected - best + 1))
+      projected=$((best - 1))
+      continue
+    fi
+    WAITING+=("$freed"$'\t'"${lines[$picked]}")
+    limits[picked]=0
+    projected=$((projected + 1))
+  done
+}
+
+print_next_start() {
+  local freed waited limit name left held activity session soonest plural="s"
+  ((${#WAITING[@]} > 0)) || { echo "Nothing waiting: a new session starts at once below its limit"; return 0; }
+  IFS=$'\t' read -r freed waited limit name <<< "${WAITING[0]}"
+  if ((freed == 0)); then
+    printf '%s\n' "${GREEN}Next: $name starts within ${POLL_SECONDS}s${NC}"
+    return 0
+  fi
+  ((freed > 1)) || plural=""
+  printf '%s\n' "${YELLOW}Full: $freed slot$plural must free before $name starts${NC} (it needs fewer than $limit active)"
+  IFS=$'\t' read -r left held activity session <<< "${HELD[0]}"
+  soonest="$session in $(human_duration "$left")"
+  IFS=$'\t' read -r left held activity session <<< "${HELD[$((freed - 1))]}"
+  if ((freed == 1)); then
+    echo "  at the latest: $soonest"
+  else
+    echo "  first one at the latest: $soonest"
+    echo "  all $freed at the latest: in $(human_duration "$left")"
+  fi
+}
+
+activity_color() {
+  case "$1" in
+    working | "in CI") printf '%s' "$GREEN" ;;
+    "needs you") printf '%s' "$YELLOW" ;;
+    *) printf '%s' "$DIM" ;;
+  esac
+}
+
+freeing_time() {
+  case "$1" in
+    "handed back" | "needs you") human_duration "$2" ;;
+    *) printf '< %s' "$(human_duration "$2")" ;;
+  esac
+}
+
+print_held() {
+  local shown="$1" index left held activity name
+  echo
+  echo "${BOLD}Holding a slot (${#HELD[@]})${NC}"
+  ((${#HELD[@]} > 0)) || { echo "  none"; return 0; }
+  printf '%s  %-11s  %8s  %8s  %s%s\n' "$DIM" state held "frees in" session "$NC"
+  for ((index = 0; index < shown; index++)); do
+    IFS=$'\t' read -r left held activity name <<< "${HELD[$index]}"
+    printf '  %s%-11s%s  %8s  %8s  %s\n' "$(activity_color "$activity")" "$activity" "$NC" \
+      "$(human_duration "$held")" "$(freeing_time "$activity" "$left")" "$name"
+  done
+  ((shown == ${#HELD[@]})) || echo "  ${DIM}+$((${#HELD[@]} - shown)) more, freeing later${NC}"
+}
+
+print_released() {
+  ((RELEASED_COUNT > 0)) || return 0
+  echo
+  echo "${BOLD}Slot given back ($RELEASED_COUNT)${NC}"
+  [[ -z "$RELEASED_NEEDS_YOU" ]] || echo "  ${YELLOW}needs you${NC}    $RELEASED_NEEDS_YOU"
+  [[ -z "$RELEASED_WORKING" ]] || echo "  ${GREEN}still open${NC}   $RELEASED_WORKING"
+  [[ -z "$RELEASED_BACK" ]] || echo "  ${DIM}handed back  $RELEASED_BACK${NC}"
+}
+
+print_waiting() {
+  local shown="$1" index freed waited limit name when
+  echo
+  echo "${BOLD}Waiting, in start order (${#WAITING[@]})${NC}"
+  ((${#WAITING[@]} > 0)) || { echo "  none"; return 0; }
+  printf '%s   #  %8s  %5s  %-14s  %s%s\n' "$DIM" waited limit starts session "$NC"
+  for ((index = 0; index < shown; index++)); do
+    IFS=$'\t' read -r freed waited limit name <<< "${WAITING[$index]}"
+    when="after $freed freed"
+    ((freed > 0)) || when="now"
+    printf '%4s  %8s  %5s  %-14s  %s\n' "$((index + 1))" "$(human_duration "$waited")" "$limit" "$when" "$name"
+  done
+  ((shown == ${#WAITING[@]})) || echo "  ${DIM}+$((${#WAITING[@]} - shown)) more${NC}"
+}
+
+fit_lists() {
+  local rows="$1" room waiting_floor=3
+  HELD_SHOWN="${#HELD[@]}" WAITING_SHOWN="${#WAITING[@]}"
+  ((rows > 0)) || return 0
+  room=$((rows - $(print_summary | wc -l) - $(print_released | wc -l) - 6))
+  ((HELD_SHOWN + WAITING_SHOWN > room)) || return 0
+  room=$((room - 2))
+  ((waiting_floor <= WAITING_SHOWN)) || waiting_floor="$WAITING_SHOWN"
+  ((HELD_SHOWN <= room - waiting_floor)) || HELD_SHOWN=$((room - waiting_floor))
+  ((HELD_SHOWN >= 1 || ${#HELD[@]} == 0)) || HELD_SHOWN=1
+  ((WAITING_SHOWN <= room - HELD_SHOWN)) || WAITING_SHOWN=$((room - HELD_SHOWN))
+  ((WAITING_SHOWN >= 1 || ${#WAITING[@]} == 0)) || WAITING_SHOWN=1
+}
+
+count_held() {
+  local wanted="$1" line activity count=0 _
+  for line in ${HELD[@]+"${HELD[@]}"}; do
+    IFS=$'\t' read -r _ _ activity _ <<< "$line"
+    [[ "$activity" != "$wanted" ]] || count=$((count + 1))
+  done
+  echo "$count"
+}
+
+held_by_activity() {
+  local activity count text=""
+  for activity in working "in CI" "needs you" "handed back" unknown; do
+    count="$(count_held "$activity")"
+    ((count == 0)) || text+="${text:+, }$count $activity"
+  done
+  echo "${text:+ ($text)}"
+}
+
+print_summary() {
+  echo "${BOLD}${#HELD[@]} sessions active${NC}$(held_by_activity), ${#WAITING[@]} waiting"
+  print_next_start
+}
+
+use_human_colors() {
+  if [[ -t 1 || "${CLICOLOR_FORCE:-0}" != 0 ]]; then
+    GREEN=$'\033[0;32m' YELLOW=$'\033[1;33m' BOLD=$'\033[1m' DIM=$'\033[2m' NC=$'\033[0m'
+  else
+    GREEN="" YELLOW="" BOLD="" DIM="" NC=""
+  fi
+}
+
+human_status() {
+  local rows="$1"
+  use_human_colors
+  if probe_due; then
+    if ((rows > 0)); then
+      "$0" status > /dev/null 2>&1 < /dev/null &
+    else
+      lock
+      reap_queue
+      review_holders
+      unlock
+    fi
+  fi
+  NOW="$(date +%s)"
+  IDLE_GRACE="$(seconds_of "${FANOUT_GATE_IDLE_GRACE:-5m}")"
+  MAX_HOLD="$(seconds_of "${FANOUT_GATE_MAX_HOLD:-4h}")"
+  PANE_STATES="$(pane_states)"
+  CI_DIRS="" CI_DIRS_READ=false
+  read_sessions
+  read_waiting_in_start_order
+  fit_lists "$rows"
+  print_summary
+  print_held "$HELD_SHOWN"
+  print_released
+  print_waiting "$WAITING_SHOWN"
+}
+
 status_command() {
-  local active
-  [[ "${1:-}" != "-h" && "${1:-}" != "--help" ]] || { usage; exit 0; }
+  local active human=false rows=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -H | --human) human=true; shift ;;
+      --rows) rows="${2:?--rows needs a value}"; positive_integer "$rows" "--rows"; shift 2 ;;
+      -h | --help) usage; exit 0 ;;
+      *) die "unknown option of status: $1" ;;
+    esac
+  done
+  [[ "$human" == true || "$rows" == 0 ]] || die "--rows goes with --human"
+  [[ "$human" == false ]] || { human_status "$rows"; return; }
   [[ -t 1 ]] || { BLUE=""; NC=""; }
   lock
   reap_queue
