@@ -32,7 +32,7 @@ LOCK_MAX_PAUSE_MILLIS=500
 WAITING_NOTICE_SECONDS=60
 OBSERVED_SMOOTHING_PERCENT=30
 OBSERVED_MIN_SAMPLES=3
-OBSERVED_MIN_SECONDS="${CI_SLOT_OBSERVED_MIN_SECONDS:-5}"
+OBSERVED_MIN_SECONDS="${CI_SLOT_OBSERVED_MIN_SECONDS:-2}"
 OBSERVED_MARGIN_PERCENT=125
 OBSERVED_MIN_CORES_MILLI=100
 DEFAULT_TIMEOUT=30m
@@ -130,14 +130,14 @@ A step that already ran successfully 3 times is admitted with the cores
 it really used (CPU time of the command and its descendants over wall
 time, smoothed), below or above its declared weight, never above the
 capacity. Below, 25% is added, up to the declared weight; above, the
-use is rounded to the nearest core, so a step keeping one core busy
-and declared 1 stays at 1. CI_SLOT_WEIGHT stays the declared weight, and
---declared turns this off. Steps are remembered per project, name and declared weight, the worktree's
-name left out, so the worktrees of a project learn together. Not
-learned: runs shorter than 5 seconds, runs using under 0.1 core (they
-hold the room for work running elsewhere, like simulators), and runs
-ending while the load is above the core count (starved, they would
-look lighter than they are).
+use is rounded to the nearest core, so a step keeping one core busy and
+declared 1 stays at 1. CI_SLOT_WEIGHT stays the declared weight, and
+--declared turns this off. Steps are remembered per project, name and
+declared weight, the worktree's name left out, so the worktrees of a
+project learn together. Not learned: runs shorter than 2 seconds, runs
+using under 0.1 core (they hold the room for work running elsewhere,
+like simulators), and runs ending while the load is above the core
+count (starved, they would look lighter than they are).
 
 A step waits while the 1 minute load stays above CI_SLOT_MAX_LOAD, so
 heavy work started outside ci-slot (Xcode builds, dev servers) is
@@ -167,7 +167,7 @@ Environment:
   CI_SLOT_STATE_DIR    State and history (default: ~/.local/state/ci-slot)
   CI_SLOT_REPORT_DIR   Set by run for COMMAND: where to write JUnit XML
   CI_SLOT_OBSERVED_MIN_SECONDS
-                       Shortest run learned (default: 5)
+                       Shortest run learned (default: 2)
   CI_SLOT_TIMEOUT      Default timeout of run (default: 30m, 0 for none)
   CI_SLOT_PRIORITY     Default class of run (default: normal)
   CI_SLOT_AGING        Wait after which a step moves up one class
