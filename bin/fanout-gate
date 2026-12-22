@@ -60,7 +60,7 @@ Options of run:
 A session stops counting as active when:
   - its process exited (crashed, tab closed, /cleanup done);
   - its herdr agent stayed idle, done or blocked (waiting on the user,
-    a review, a question) for FANOUT_GATE_IDLE_GRACE (default 15m),
+    a review, a question) for FANOUT_GATE_IDLE_GRACE (default 5m),
     with no ci-slot step running or queued under its directory: a
     session waiting on its local CI keeps its slot. A step in a git
     worktree nested under that directory belongs to the session of
@@ -211,7 +211,7 @@ reap_queue() {
 
 review_holders() {
   local probe=false entry now state ci_dirs="" idle_grace max_hold
-  idle_grace="$(seconds_of "${FANOUT_GATE_IDLE_GRACE:-15m}")"
+  idle_grace="$(seconds_of "${FANOUT_GATE_IDLE_GRACE:-5m}")"
   max_hold="$(seconds_of "${FANOUT_GATE_MAX_HOLD:-4h}")"
   now="$(date +%s)"
   if probe_due; then
