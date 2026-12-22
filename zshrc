@@ -138,7 +138,7 @@ path=(
   /opt/homebrew/opt/libpq/bin
   $HOME/.lmstudio/bin
   $HOME/.opencode/bin
-  $path
+  ${(M)path:#/*}  # Absolute only: a running herdr or tmux server still hands ./bin down
 )
 
 # Bun completions (lazy)

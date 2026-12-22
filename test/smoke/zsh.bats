@@ -42,3 +42,12 @@ now_ms() {
   assert_equal "$status" 0
   assert_missing "$BATS_TEST_TMPDIR/ran"
 }
+
+@test "a relative PATH entry handed down by an old session is dropped" {
+  mkdir -p "$BATS_TEST_TMPDIR/repo/bin"
+  printf '#!/bin/sh\ntouch "%s/ran"\n' "$BATS_TEST_TMPDIR" > "$BATS_TEST_TMPDIR/repo/bin/only-in-the-repository"
+  chmod +x "$BATS_TEST_TMPDIR/repo/bin/only-in-the-repository"
+  PATH="./bin:$PATH" run zsh -ic "cd '$BATS_TEST_TMPDIR/repo' && only-in-the-repository"
+  assert_equal "$status" 127
+  assert_missing "$BATS_TEST_TMPDIR/ran"
+}
