@@ -14,9 +14,16 @@ Usage: $(basename "$0") < hook-input.json
 Claude Code PreToolUse hook. Reads the tool call as JSON on stdin and
 exits 2, with the reason on stderr, when a Bash command would skip the
 git hooks of ~/dotfiles/git-hooks: git push or git commit with
---no-verify, git commit -n, git -c core.hooksPath=..., or
-git config core.hooksPath <value>. Quoted text and heredoc bodies (a
-commit message) are not taken for options.
+--no-verify, git commit -n, git -c core.hooksPath=...,
+GIT_CONFIG_KEY_<n>=core.hooksPath or git config core.hooksPath <value>.
+It looks inside loops and conditions, \$(...), bash -c, eval and behind
+launchers (timeout, env, nice, sudo, xargs, nohup, ci-slot...). Quoted
+text and heredoc bodies (a commit message) are not taken for options.
+
+It catches a slip, not an attacker. Let through: a script file or a
+heredoc given to a shell, find -exec, ssh, git submodule foreach, a git
+alias, --config-env, an option held in a variable, and --no-verify of
+git merge, rebase or am.
 
 Options:
   -h, --help    Show this help message
@@ -30,7 +37,7 @@ LIBRARY="${BASH_SOURCE[0]%/*}/lib/common.sh"
 # shellcheck source=lib/common.sh
 source "$LIBRARY" || { echo "Blocked: $LIBRARY is missing, so the tool call could not be checked" >&2; exit 2; }
 
-SEPARATOR=$'\x1e'
+HOOKS_PATH_KEY='^core\.[hH][oO][oO][kK][sS][pP][aA][tT][hH]'
 
 refuse() {
   trap - ERR
@@ -46,63 +53,6 @@ MESSAGE
 }
 
 trap 'refuse "the hook itself failed, so the tool call could not be checked"' ERR
-
-tokens_of() {
-  local command="$1" length index=0 character quote="" token="" has_token=false
-  local heredoc_delimiter="" pending_delimiter=false line
-  length="${#command}"
-  emit() {
-    if [[ "$has_token" == true ]]; then
-      if [[ "$pending_delimiter" == true ]]; then
-        heredoc_delimiter="$token"
-        pending_delimiter=false
-      elif [[ "$token" == "<<"* && "$token" != "<<<"* ]]; then
-        token="${token#<<}"
-        token="${token#-}"
-        if [[ -n "$token" ]]; then heredoc_delimiter="$token"; else pending_delimiter=true; fi
-      fi
-      printf '%s\n' "$token"
-    fi
-    token=""
-    has_token=false
-  }
-  while ((index < length)); do
-    character="${command:index:1}"
-    index=$((index + 1))
-    if [[ -n "$quote" ]]; then
-      if [[ "$character" == "$quote" ]]; then
-        quote=""
-      elif [[ "$quote" == '"' && "$character" == '\' ]]; then
-        token+="${command:index:1}"
-        index=$((index + 1))
-      else
-        token+="$character"
-      fi
-      continue
-    fi
-    case "$character" in
-      "'"|'"') quote="$character"; has_token=true ;;
-      '\') token+="${command:index:1}"; index=$((index + 1)); has_token=true ;;
-      ' '|$'\t') emit ;;
-      $'\n')
-        emit
-        printf '%s\n' "$SEPARATOR"
-        if [[ -n "$heredoc_delimiter" ]]; then
-          while ((index < length)); do
-            line="${command:index}"
-            line="${line%%$'\n'*}"
-            index=$((index + ${#line} + 1))
-            [[ "${line#"${line%%[![:space:]]*}"}" == "$heredoc_delimiter" ]] && break
-          done
-          heredoc_delimiter=""
-        fi
-        ;;
-      ';'|'&'|'|'|'('|')'|'`') emit; printf '%s\n' "$SEPARATOR" ;;
-      *) token+="$character"; has_token=true ;;
-    esac
-  done
-  emit
-}
 
 commit_short_flags_skip_hooks() {
   local cluster="${1#-}" index character
@@ -120,7 +70,7 @@ check_git_invocation() {
     word="${words[index]}"
     case "$word" in
       -c)
-        [[ "${words[index + 1]:-}" =~ ^core\.[hH][oO][oO][kK][sS][pP][aA][tT][hH]= ]] &&
+        [[ "${words[index + 1]:-}" =~ $HOOKS_PATH_KEY= ]] &&
           refuse "git -c core.hooksPath skips the git hooks"
         index=$((index + 2))
         ;;
@@ -135,10 +85,10 @@ check_git_invocation() {
     commit) check_options commit "${arguments[@]+"${arguments[@]}"}" ;;
     config)
       for ((index = 0; index < ${#arguments[@]}; index++)); do
-        if [[ "${arguments[index]}" =~ ^core\.[hH][oO][oO][kK][sS][pP][aA][tT][hH]$ && -n "${arguments[index + 1]:-}" ]]; then
+        if [[ "${arguments[index]}" =~ $HOOKS_PATH_KEY$ && -n "${arguments[index + 1]:-}" ]]; then
           refuse "git config core.hooksPath replaces the git hooks"
         fi
-        [[ "${arguments[index]}" == --unset* && "${arguments[index + 1]:-}" =~ ^core\.[hH][oO][oO][kK][sS][pP][aA][tT][hH]$ ]] &&
+        [[ "${arguments[index]}" == --unset* && "${arguments[index + 1]:-}" =~ $HOOKS_PATH_KEY$ ]] &&
           refuse "git config --unset core.hooksPath disables the git hooks"
       done
       ;;
@@ -168,29 +118,15 @@ check_options() {
   return 0
 }
 
-check_command() {
-  local segment=() token
-  while IFS= read -r token; do
-    if [[ "$token" == "$SEPARATOR" ]]; then
-      check_segment "${segment[@]+"${segment[@]}"}"
-      segment=()
-    else
-      segment+=("$token")
-    fi
-  done < <(tokens_of "$1")
-  check_segment "${segment[@]+"${segment[@]}"}"
-}
-
-check_segment() {
-  local words=("$@") index
-  for ((index = 0; index < ${#words[@]}; index++)); do
-    case "${words[index]}" in
-      git|*/git) check_git_invocation "${words[@]:index}"; return 0 ;;
-      *=*|env|command|exec|sudo|nice|time|xargs|ci-slot) ;;
-      -*) ;;
-      *) return 0 ;;
-    esac
+check_invocation() {
+  local word
+  for word in ${LEADING_WORDS[@]+"${LEADING_WORDS[@]}"} "$@"; do
+    [[ "$word" == GIT_CONFIG_KEY_* && "${word#*=}" =~ $HOOKS_PATH_KEY$ ]] &&
+      refuse "${word%%=*} set to core.hooksPath skips the git hooks"
   done
+  case "$1" in
+    git|*/git) check_git_invocation "$@" ;;
+  esac
   return 0
 }
 
@@ -201,5 +137,5 @@ TOOL="$(jq -r '.tool_name // empty' <<< "$INPUT")" ||
   refuse "the hook input is not valid JSON, so the tool call could not be checked"
 [[ "$TOOL" == Bash ]] || exit 0
 COMMAND="$(jq -r '.tool_input.command // empty' <<< "$INPUT")"
-check_command "$COMMAND"
+for_each_invocation "$COMMAND" git check_invocation
 exit 0
