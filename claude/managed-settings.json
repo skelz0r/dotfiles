@@ -193,7 +193,7 @@
         ]
       },
       {
-        "matcher": "Edit|MultiEdit|Write|NotebookEdit|Bash|mcp__.*inear.*__(save|create|delete)_.*",
+        "matcher": "Edit|MultiEdit|Write|NotebookEdit|Bash|mcp__.*inear.*",
         "hooks": [
           {
             "type": "command",

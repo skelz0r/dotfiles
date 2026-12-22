@@ -14,11 +14,18 @@ Claude Code PreToolUse hook. While bin/plan-only marks a worktree,
 exits 2 with the reason on stderr on:
   - Edit, MultiEdit, Write or NotebookEdit of a file under it;
   - from a session whose cwd is under it, or a command naming it:
-    git commit, push, merge, rebase, cherry-pick or am; gh pr create,
-    merge, comment, review or edit; gh issue create, comment, close or
-    edit; gh api with a write method;
-  - from a session whose cwd is under it: Linear MCP tools that write
-    (save_*, create_*, delete_*).
+    git commit, push, merge, rebase, cherry-pick, revert or am; gh pr,
+    issue, release, label, gist, repo, project, discussion, secret or
+    variable with anything but a read (list, view, diff, checks...);
+    gh api with a write method, with fields and no method (a POST), or
+    with a GraphQL mutation;
+  - from a session whose cwd is under it: Linear MCP tools, except those
+    named as a read (Get*, List*, Search*, Retrieve*, Query*...).
+Commands are also read inside loops, \$(...), bash -c and behind
+launchers (timeout, ci-slot...), and in a script the same command writes
+by heredoc and runs. Let through: files changed by a shell command
+(sed -i, >), git stash, reset or tag, gh run and gh workflow, a script
+written earlier, a GraphQL query read from a file.
 Without any mark it allows everything before reading its input.
 
 Options:
@@ -34,7 +41,9 @@ LIBRARY="${BASH_SOURCE[0]%/*}/lib/common.sh"
 source "$LIBRARY" || { echo "Blocked: $LIBRARY is missing, so the tool call could not be checked" >&2; exit 2; }
 
 STATE_DIR="${PLAN_ONLY_STATE_DIR:-$HOME/.local/state/plan-only}"
-WRITE_COMMAND='(^|[;&|(`[:space:]])(git([[:space:]]+-[cC][[:space:]]+[^[:space:]]+)*[[:space:]]+(commit|push|merge|rebase|cherry-pick|am)|gh[[:space:]]+(pr[[:space:]]+(create|merge|comment|review|edit)|issue[[:space:]]+(create|comment|close|edit)|api[[:space:]].*(-X|--method)[[:space:]]*(POST|PATCH|PUT|DELETE)))([[:space:]]|$|[;&|)])'
+WRITE_IN_A_SCRIPT='(^|[;&|(`[:space:]])(git([[:space:]]+-[cC][[:space:]]+[^[:space:]]+)*[[:space:]]+(commit|push|merge|rebase|cherry-pick|revert|am)|gh[[:space:]]+(pr[[:space:]]+(create|merge|comment|review|edit|close|reopen|ready)|issue[[:space:]]+(create|comment|close|reopen|edit)|release[[:space:]]+create|api[[:space:]].*(-X|--method)[[:space:]]*(POST|PATCH|PUT|DELETE)))([[:space:]]|$|[;&|)])'
+LINEAR_READ='^((Get|List|Search|Retrieve|Describe|Query|Read|Aggregate|Check|View|Extract|Suggest)([A-Z].*)?|(get|list|search|retrieve|describe|query|read|aggregate|check|view|extract|suggest)([_-].*)?|authenticate|complete_authentication)$'
+GRAPHQL_MUTATION='(^|[^[:alnum:]_])mutation[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)?[[:space:]]*[({]'
 
 shopt -s nullglob
 MARKERS=("$STATE_DIR"/*)
@@ -98,6 +107,75 @@ marked_worktree_of() {
   return 1
 }
 
+git_writes() {
+  local index=1
+  local words=("$@")
+  while ((index < ${#words[@]})); do
+    case "${words[index]}" in
+      -c|-C|--git-dir|--work-tree|--namespace|--exec-path|--config-env) index=$((index + 2)) ;;
+      -*) index=$((index + 1)) ;;
+      commit|push|merge|rebase|cherry-pick|revert|am) return 0 ;;
+      *) return 1 ;;
+    esac
+  done
+  return 1
+}
+
+gh_api_writes() {
+  local index method="" has_fields=false
+  local words=("$@")
+  for ((index = 0; index < ${#words[@]}; index++)); do
+    case "${words[index]}" in
+      -X|--method) index=$((index + 1)); method="${words[index]:-}" ;;
+      --method=*) method="${words[index]#*=}" ;;
+      -X*) method="${words[index]#-X}" ;;
+      -H|--header|-q|--jq|-t|--template|-p|--preview|--cache|--hostname) index=$((index + 1)) ;;
+      -f*|-F*|--field|--field=*|--raw-field|--raw-field=*|--input|--input=*) has_fields=true ;;
+      graphql) [[ "$COMMAND" =~ $GRAPHQL_MUTATION ]]; return ;;
+    esac
+  done
+  case "$method" in
+    [gG][eE][tT]|[hH][eE][aA][dD]) return 1 ;;
+    "") [[ "$has_fields" == true ]] ;;
+    *) return 0 ;;
+  esac
+}
+
+gh_writes() {
+  local index=1 group=""
+  local words=("$@")
+  while ((index < ${#words[@]})); do
+    case "${words[index]}" in
+      -R|--repo) index=$((index + 1)) ;;
+      -*) ;;
+      api)
+        [[ -n "$group" ]] || { gh_api_writes "${words[@]:index + 1}"; return; }
+        return 0
+        ;;
+      *)
+        if [[ -z "$group" ]]; then
+          group="${words[index]}"
+          [[ "$group" =~ ^(pr|issue|release|label|gist|repo|project|discussion|secret|variable)$ ]] || return 1
+        else
+          [[ ! "${words[index]}" =~ ^(list|ls|view|status|diff|checks|checkout|co|clone|download|get|verify|verify-asset|set-default|item-list|field-list)$ ]]
+          return
+        fi
+        ;;
+    esac
+    index=$((index + 1))
+  done
+  return 1
+}
+
+COMMAND_WRITES=false
+note_write() {
+  case "${1##*/}" in
+    git) if git_writes "$@"; then COMMAND_WRITES=true; fi ;;
+    gh) if gh_writes "$@"; then COMMAND_WRITES=true; fi ;;
+  esac
+  return 0
+}
+
 TOOL="$(field .tool_name)"
 CWD="$(field .cwd)"
 [[ -n "$CWD" && -d "$CWD" ]] && CWD="$(cd "$CWD" && pwd -P)"
@@ -111,16 +189,19 @@ case "$TOOL" in
     fi
     ;;
   Bash)
-    command="$(field .tool_input.command)"
-    if [[ "$command" =~ $WRITE_COMMAND ]]; then
+    COMMAND="$(field .tool_input.command)"
+    for_each_invocation "$COMMAND" "git|gh" note_write || COMMAND_WRITES=true
+    [[ "$RUNS_A_SCRIPT" == true && "$COMMAND" == *"<<"* && "$COMMAND" =~ $WRITE_IN_A_SCRIPT ]] && COMMAND_WRITES=true
+    if [[ "$COMMAND_WRITES" == true ]]; then
       [[ -z "$SESSION_WORKTREE" ]] || refuse "this command commits, pushes or posts" "$SESSION_WORKTREE"
       for worktree in "${WORKTREES[@]}"; do
-        [[ "$command" != *"$worktree"* ]] || refuse "this command commits, pushes or posts" "$worktree"
+        [[ "$COMMAND" != *"$worktree"* ]] || refuse "this command commits, pushes or posts" "$worktree"
       done
     fi
     ;;
-  mcp__*inear*__save_* | mcp__*inear*__create_* | mcp__*inear*__delete_*)
-    [[ -z "$SESSION_WORKTREE" ]] || refuse "$TOOL writes to Linear" "$SESSION_WORKTREE"
+  mcp__*inear*__*)
+    [[ -z "$SESSION_WORKTREE" || "${TOOL##*__}" =~ $LINEAR_READ ]] ||
+      refuse "$TOOL is not known to only read Linear" "$SESSION_WORKTREE"
     ;;
 esac
 exit 0

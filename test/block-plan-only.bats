@@ -120,3 +120,68 @@ bash_in() {
   run hook "{broken elsewhere"
   assert_equal "$status" 0
 }
+
+matched_by_the_settings() {
+  jq -e --arg tool "$1" '[.hooks.PreToolUse[] | select(.hooks[].command | contains("block-plan-only")) | .matcher as $matcher
+    | $tool | test("^(" + $matcher + ")$")] | any' "$REPO_ROOT/claude/managed-settings.json" > /dev/null
+}
+
+@test "a session in plan mode reads Linear but cannot write to it, whatever the name of the tool" {
+  "$REPO_ROOT/bin/plan-only" on "$TOPIC"
+  local tool
+  for tool in CreateIssue PostComment UpdateIssue DeleteIssue MergePullRequest BulkUpdateIssue ResolveComment PrepareFileUpload create_comment; do
+    matched_by_the_settings "mcp__linear-server__$tool"
+    run hook "$(tool_call "mcp__linear-server__$tool" "$TOPIC" '{}')"
+    assert_equal "$status" 2
+  done
+  for tool in GetPullRequestDiff ListIssues SearchEntities RetrieveEntities DescribeEntityTypes QueryIssueActivity ReadFile AggregateProjects CheckTriageResponsibility ViewImage ExtractImages SuggestIssueProperties get_issue search_documentation; do
+    run hook "$(tool_call "mcp__linear-server__$tool" "$TOPIC" '{}')"
+    assert_equal "$status" 0
+  done
+}
+
+@test "a session in plan mode cannot post to GitHub through any form of gh" {
+  "$REPO_ROOT/bin/plan-only" on "$TOPIC"
+  local command
+  for command in "gh api repos/a/b/issues/1/comments -f body=hi" "gh api --method=PATCH repos/a/b/issues/1" \
+    "gh api graphql -f query='mutation { addComment(input: {}) { id } }'" "gh pr close 3" "gh pr ready 3" \
+    "gh issue reopen 3" "gh release create v1" "gh -R a/b pr create" "gh pr -R a/b comment 3 --body x"; do
+    run hook "$(bash_in "$TOPIC" "$command")"
+    assert_equal "$status" 2
+  done
+  for command in "gh -R a/b pr view 3 --comments" "gh pr checks 3" "gh release list" "gh run view 12 --log-failed" \
+    "gh api -X GET search/issues -f q=bug" "gh api graphql -f query='query { viewer { login } }'"; do
+    run hook "$(bash_in "$TOPIC" "$command")"
+    assert_equal "$status" 0
+  done
+}
+
+@test "a session in plan mode cannot commit behind options, a launcher or a loop" {
+  "$REPO_ROOT/bin/plan-only" on "$TOPIC"
+  local command
+  for command in "git --no-pager commit -m x" "git revert HEAD" "timeout 60 git push" "if true; then git commit -m x; fi" "bash -c 'git commit -m x'"; do
+    run hook "$(bash_in "$TOPIC" "$command")"
+    assert_equal "$status" 2
+  done
+}
+
+@test "a session in plan mode cannot commit from a script it writes and runs at once" {
+  "$REPO_ROOT/bin/plan-only" on "$TOPIC"
+  run hook "$(bash_in "$TOPIC" "cat > /tmp/fix.sh << 'END'
+git add app.rb; git commit -q -m x
+END
+bash /tmp/fix.sh")"
+  assert_equal "$status" 2
+  run hook "$(bash_in "$TOPIC" "bash << 'END'
+git push
+END")"
+  assert_equal "$status" 2
+}
+
+@test "a plan that mentions git commit can be written outside the worktree" {
+  "$REPO_ROOT/bin/plan-only" on "$TOPIC"
+  run hook "$(bash_in "$TOPIC" "cat > /tmp/plan.md << 'END'
+Then git commit and gh pr create
+END")"
+  assert_equal "$status" 0
+}

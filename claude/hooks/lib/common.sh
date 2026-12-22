@@ -25,7 +25,9 @@ NEWLINE_IN_WORD=$'\037'
 # its program on, looking through shell keywords, assignments, bash -c,
 # eval and launchers (timeout, env, ci-slot...). Behind a launcher the
 # program is the first word matching the regex PROGRAMS. The words before
-# the program are left in LEADING_WORDS.
+# the program are left in LEADING_WORDS. RUNS_A_SCRIPT turns true when a
+# shell is given a file or its standard input, which are not looked into.
+RUNS_A_SCRIPT=false
 for_each_invocation() {
   local command="$1" programs="$2" callback="$3" parsed word words=()
   parsed="$(LC_ALL=C awk -f "$HOOKS_LIBRARY/shell-words.awk" <<< "$command")" || return 1
@@ -77,13 +79,15 @@ visit_program() {
   case "${words[0]##*/}" in
     bash|sh|zsh|dash)
       for ((index = 1; index < ${#words[@]}; index++)); do
-        [[ "${words[index]}" == -* ]] || return 0
+        [[ "${words[index]}" == -* ]] || break
         if [[ "${words[index]}" =~ ^-[a-zA-Z]*c[a-zA-Z]*$ ]]; then
           for_each_invocation "${words[index + 1]:-}" "$programs" "$callback"
           return
         fi
       done
+      RUNS_A_SCRIPT=true
       ;;
+    source|.) RUNS_A_SCRIPT=true ;;
     eval) for_each_invocation "${words[*]:1}" "$programs" "$callback" ;;
     *) "$callback" "${words[@]}" ;;
   esac
