@@ -58,7 +58,7 @@ stays_absent() {
 
 queued() {
   local tries=0
-  until "$GATE" status | sed -n '/^waiting:/,$p' | grep -q " $1\$"; do
+  until "$GATE" status | sed -n '/^waiting:/,$p' | grep -Eq " $1(  \[.*\])?\$"; do
     tries=$((tries + 1))
     [[ "$tries" -lt 100 ]] || { echo "$1 never queued"; "$GATE" status; return 1; }
     sleep 0.05
@@ -107,6 +107,62 @@ queued() {
   touch "$WORK/done-a"
   wait_for "$WORK/b.started"
   stays_absent "$WORK/c.started"
+}
+
+six_active_and_five_low_limits_waiting() {
+  local index
+  for index in 1 2 3 4 5 6; do
+    session "active$index" --limit 10
+    wait_for "$WORK/active$index.started"
+  done
+  for index in 1 2 3 4 5; do
+    session "low$index" --limit 4
+    queued "low$index"
+  done
+}
+
+@test "sessions held by their own low limit let a higher limit behind them start" {
+  six_active_and_five_low_limits_waiting
+  session high --limit 10
+  wait_for "$WORK/high.started"
+  [[ ! -e "$WORK/low1.started" ]]
+  assert_contains "$("$GATE" status)" "low1  [starts below 4 active]"
+  assert_contains "$(cat "$WORK/low1.err")" "queued, 1 in line, 6/4 sessions active, starts below 4"
+}
+
+@test "sessions trying at the same time never exceed the limit of the admitted ones" {
+  local index tries=0
+  export FANOUT_GATE_POLL_SECONDS=1 FANOUT_GATE_PROBE_SECONDS=60
+  six_active_and_five_low_limits_waiting
+  for index in 1 2 3 4 5 6 7 8; do
+    session "high$index" --limit 10
+  done
+  until [[ "$(cat "$WORK"/high*.err | grep -c "10/10 sessions active")" -ge 4 ]]; do
+    tries=$((tries + 1))
+    [[ "$tries" -lt 300 ]] || { "$GATE" status; return 1; }
+    sleep 0.1
+  done
+  sleep 1
+  [ "$(find "$WORK" -name 'high*.started' | wc -l)" -eq 4 ]
+  [ "$(find "$WORK" -name 'low*.started' | wc -l)" -eq 0 ]
+  assert_contains "$("$GATE" status)" "active: 10"
+}
+
+@test "a session limited to 4 starts as soon as fewer than 4 are active, before those behind it" {
+  local index
+  for index in 1 2 3 4; do
+    session "active$index" --limit 10
+    wait_for "$WORK/active$index.started"
+  done
+  FANOUT_GATE_POLL_SECONDS=4 session low --limit 4
+  queued low
+  touch "$WORK/done-active1"
+  until "$GATE" status | grep -q "^active: 3$"; do sleep 0.05; done
+  session high --limit 10
+  queued high
+  stays_absent "$WORK/high.started"
+  wait_for "$WORK/low.started"
+  wait_for "$WORK/high.started"
 }
 
 @test "a session closed while waiting leaves the line" {

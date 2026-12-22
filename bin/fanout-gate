@@ -35,12 +35,19 @@ launched through 'run' in its own tab: it waits there, outside the
 ci-slot queue, and starts in arrival order once fewer than N sessions
 are active. One pool for every fan-out of this machine.
 
+Each session carries its own limit: one whose limit is reached lets
+those behind it with a higher limit start. A low limit thus means "only
+when the machine is that quiet": it may wait as long as sessions with a
+higher limit keep coming, and has priority over those behind it once
+the active ones drop below its limit.
+
 Commands:
   run [OPTIONS] -- COMMAND...   Wait for a slot, then exec COMMAND (the
                                 setup script and dclaude), which keeps
                                 the slot while it is active
   status                        Print the limit, the active sessions and
-                                the waiting ones
+                                the waiting ones, marked "starts below N
+                                active" when their own limit holds them
 
 Options of run:
   -n, --name NAME       Label shown by status (default: COMMAND)
@@ -246,13 +253,28 @@ next_ticket() {
   printf '%s/%012d' "$QUEUE_DIR" "$counter"
 }
 
+may_start() {
+  local ticket="$1" limit="$2" active="$3" entry entry_limit projected
+  projected="$active"
+  for entry in "$QUEUE_DIR"/*; do
+    [[ -f "$entry" ]] || continue
+    [[ "$entry" != "$ticket" ]] || break
+    load_entry "$entry"
+    entry_limit="${ENTRY_LIMIT:-$DEFAULT_LIMIT}"
+    ((projected < entry_limit)) || continue
+    projected=$((projected + 1))
+    ((projected < entry_limit)) || return 1
+  done
+  ((projected < limit))
+}
+
 try_admit() {
   local ticket="$1" limit="$2" active rank
   reap_queue
   review_holders
   active="$(active_count)"
   rank="$(rank_of "$ticket")"
-  if ((rank < limit - active)); then
+  if may_start "$ticket" "$limit" "$active"; then
     load_entry "$ticket"
     ENTRY_SINCE="$(date +%s)"
     write_entry "$HOLDERS_DIR/${ticket##*/}"
@@ -264,7 +286,7 @@ try_admit() {
 }
 
 run_command() {
-  local name="" limit="${FANOUT_GATE_LIMIT:-$DEFAULT_LIMIT}" ticket shown=""
+  local name="" limit="${FANOUT_GATE_LIMIT:-$DEFAULT_LIMIT}" ticket shown="" reason
   while [[ $# -gt 0 ]]; do
     case "$1" in
       -n | --name) name="${2:?--name needs a value}"; shift 2 ;;
@@ -293,7 +315,9 @@ run_command() {
     fi
     unlock
     if [[ "$shown" != "$WAIT_RANK/$WAIT_ACTIVE" ]]; then
-      echo -e "${YELLOW}fanout-gate: queued, ${WAIT_RANK} in line, ${WAIT_ACTIVE}/${limit} sessions active${NC} ($name)" >&2
+      reason="waiting for its turn"
+      ((WAIT_ACTIVE < limit)) || reason="starts below $limit"
+      echo -e "${YELLOW}fanout-gate: queued, ${WAIT_RANK} in line, ${WAIT_ACTIVE}/${limit} sessions active, ${reason}${NC} ($name)" >&2
       shown="$WAIT_RANK/$WAIT_ACTIVE"
     fi
     sleep "$POLL_SECONDS"
@@ -305,7 +329,7 @@ run_command() {
 }
 
 print_section() {
-  local title="$1" dir="$2" entry now line
+  local title="$1" dir="$2" active="$3" entry now line
   now="$(date +%s)"
   echo -e "${BLUE}$title:${NC}"
   for entry in "$dir"/*; do
@@ -317,20 +341,24 @@ print_section() {
       line+="  [released: $ENTRY_RELEASED]"
     elif [[ -n "$ENTRY_IDLE_SINCE" ]]; then
       line+="  [idle $((now - ENTRY_IDLE_SINCE))s]"
+    elif [[ "$dir" == "$QUEUE_DIR" ]] && ((active >= ${ENTRY_LIMIT:-$DEFAULT_LIMIT})); then
+      line+="  [starts below ${ENTRY_LIMIT:-$DEFAULT_LIMIT} active]"
     fi
     echo "$line"
   done
 }
 
 status_command() {
+  local active
   [[ "${1:-}" != "-h" && "${1:-}" != "--help" ]] || { usage; exit 0; }
   [[ -t 1 ]] || { BLUE=""; NC=""; }
   lock
   reap_queue
   review_holders
-  echo "active: $(active_count)"
-  print_section "sessions" "$HOLDERS_DIR"
-  print_section "waiting" "$QUEUE_DIR"
+  active="$(active_count)"
+  echo "active: $active"
+  print_section "sessions" "$HOLDERS_DIR" "$active"
+  print_section "waiting" "$QUEUE_DIR" "$active"
   unlock
 }
 
