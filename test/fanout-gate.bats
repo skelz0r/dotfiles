@@ -212,6 +212,40 @@ six_active_and_five_low_limits_waiting() {
   wait_for "$WORK/b.started"
 }
 
+main_checkout_with_worktree() {
+  local repo="$1" worktree="$2"
+  git init -q "$repo"
+  git -C "$repo" -c user.name=test -c user.email=test@example.com commit -q --allow-empty -m init
+  git -C "$repo" worktree add -q "$worktree"
+  mkdir -p "$worktree/spec"
+}
+
+@test "a session idle in the main checkout is released while a CI runs in one of its worktrees" {
+  export FANOUT_GATE_IDLE_GRACE=1
+  main_checkout_with_worktree "$WORK/wt-a" "$WORK/wt-a/trees/topic"
+  echo "    3     34s  pid 1       bulk   rspec  ($WORK/wt-a/trees/topic/spec)  [observed, declared 4]" > "$WORK/ci-slot-status"
+  session a --limit 1
+  wait_for "$WORK/a.started"
+  echo idle > "$WORK/agent-pane-a"
+  session b --limit 1
+  wait_for "$WORK/b.started"
+  assert_contains "$("$GATE" status)" "a  [released: idle]"
+}
+
+@test "a session idle in a worktree keeps its slot while a CI runs in that worktree" {
+  export FANOUT_GATE_IDLE_GRACE=1
+  main_checkout_with_worktree "$WORK/main" "$WORK/wt-a"
+  echo "    3     34s  pid 1       bulk   rspec  ($WORK/wt-a/spec)  [observed, declared 4]" > "$WORK/ci-slot-status"
+  session a --limit 1
+  wait_for "$WORK/a.started"
+  echo idle > "$WORK/agent-pane-a"
+  session b --limit 1
+  sleep 2
+  [[ ! -e "$WORK/b.started" ]]
+  rm "$WORK/ci-slot-status"
+  wait_for "$WORK/b.started"
+}
+
 @test "a session back at work after its release counts again and holds back new ones" {
   export FANOUT_GATE_IDLE_GRACE=1
   session a --limit 1

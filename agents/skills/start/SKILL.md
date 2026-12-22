@@ -350,7 +350,7 @@ active ones, however long that takes, and never holds back those
 behind it with a higher limit: do not raise a limit to get past it.
 `fanout-gate --help` gives when a session stops counting (process
 gone, agent idle or blocked 15 min with no ci-slot step under its
-worktree, 4 h held) and when it counts again (back at work);
+own directory, those of nested worktrees left out, 4 h held) and when it counts again (back at work);
 `fanout-gate status` lists the active and waiting ones. Their local CIs also queue behind the normal ones with
 `CI_SLOT_PRIORITY=bulk`.
 

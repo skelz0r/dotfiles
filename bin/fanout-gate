@@ -62,7 +62,9 @@ A session stops counting as active when:
   - its herdr agent stayed idle, done or blocked (waiting on the user,
     a review, a question) for FANOUT_GATE_IDLE_GRACE (default 15m),
     with no ci-slot step running or queued under its directory: a
-    session waiting on its local CI keeps its slot;
+    session waiting on its local CI keeps its slot. A step in a git
+    worktree nested under that directory belongs to the session of
+    the worktree, not to one opened in the main checkout;
   - it held its slot for FANOUT_GATE_MAX_HOLD (default 4h), whatever
     its state: the safety net under tmux, which gives no agent state.
 A session released as idle counts again once its agent works or a
@@ -164,12 +166,29 @@ ci_slot_dirs() {
   done
 }
 
+is_worktree() {
+  local gitdir=""
+  [[ -f "$1/.git" ]] || return 1
+  IFS= read -r gitdir < "$1/.git" || true
+  [[ "$gitdir" =~ ^gitdir:.*/worktrees/[^/]+$ ]]
+}
+
+in_nested_worktree() {
+  local cwd="$1" dir="$2"
+  while [[ "$dir" == "$cwd"/* ]]; do
+    ! is_worktree "$dir" || return 0
+    dir="${dir%/*}"
+  done
+  return 1
+}
+
 uses_ci_slot() {
   local cwd="$1" dirs="$2" dir
   [[ -n "$cwd" ]] || return 1
   while IFS= read -r dir; do
     [[ -n "$dir" ]] || continue
-    [[ "$dir" == "$cwd" || "$dir" == "$cwd"/* ]] && return 0
+    [[ "$dir" == "$cwd" || "$dir" == "$cwd"/* ]] || continue
+    in_nested_worktree "$cwd" "$dir" || return 0
   done <<< "$dirs"
   return 1
 }
