@@ -32,6 +32,8 @@ TARGET, KEYS, CHECKS, RUNS, ITEM, tab-separated) and acts on each:
   wake   navette post --status waiting on the item ITEM of the work
          running on that branch, so the red shows in the inbox and its
          answer goes back to that session
+  stuck  navette post --status waiting on an item of its own: the fix tab
+         did not work out, ITEM says why, and none opens any more
 
 The fix tab is named ci-<repo>-<pr number or branch>: a later red of
 the same branch goes to the same Claude while it runs. It runs in the
@@ -40,8 +42,10 @@ at $DOTFILES_ROOT, by the origin remote, preferring one with a herdr
 workspace; without a clone it runs in $WORK_ROOT, in Home.
 
 Each handled line appends to \$AGS_JOB_STATE_DIR/dispatched:
-rerun|REPO|SHA and rerun-check|KEY, fix|KEY or wake|KEY. A line that
-fails is left out, so the next run lists it again.
+rerun|REPO|SHA and rerun-check|KEY, fix|KEY, wake|KEY or
+stuck|fix|KEY. A line that fails is left out, so the next run lists it
+again. The job of a fix goes through dispatch-outcomes record, so
+ci-watch lists the red again when its tab fails later.
 
 Exit codes: 0 every line handled, 1 at least one failed, 2 usage.
 
@@ -129,7 +133,7 @@ fix_prompt() {
 }
 
 fix_line() {
-  local repository="$1" branch="$2" sha="$3" target="$4" keys="$5" checks="$6" runs="$7" clone suffix name
+  local repository="$1" branch="$2" sha="$3" target="$4" keys="$5" checks="$6" runs="$7" clone suffix name job_id key_list
   clone="$(clone_of "$repository")"
   if [[ "$target" =~ /pull/([0-9]+)$ ]]; then
     suffix="${BASH_REMATCH[1]}"
@@ -141,8 +145,10 @@ fix_line() {
     say "$YELLOW" "would queue $name (${clone:-$WORK_ROOT}): $(fix_prompt "$repository" "$branch" "$sha" "$target" "$checks" "$runs")"
     return
   fi
-  fix_prompt "$repository" "$branch" "$sha" "$target" "$checks" "$runs" \
-    | "$HERDR_DISPATCH" enqueue --new-tab "$name" --cwd "${clone:-$WORK_ROOT}" > /dev/null || return 1
+  job_id="$(fix_prompt "$repository" "$branch" "$sha" "$target" "$checks" "$runs" \
+    | "$HERDR_DISPATCH" enqueue --new-tab "$name" --cwd "${clone:-$WORK_ROOT}")" || return 1
+  IFS=';' read -r -a key_list <<< "$keys"
+  "$SCRIPT_DIR/dispatch-outcomes" record "$job_id" "${key_list[@]/#/fix|}" || return 1
   record_keys fix "$keys"
   say "$GREEN" "queued $name (${clone:-$WORK_ROOT}): $repository@${sha:0:7} $checks"
 }
@@ -160,6 +166,21 @@ wake_line() {
   say "$GREEN" "posted on $item: $repository@${sha:0:7} $checks"
 }
 
+stuck_line() {
+  local repository="$1" branch="$2" sha="$3" keys="$4" checks="$5" runs="$6" reason="$7"
+  if $DRY_RUN; then
+    say "$YELLOW" "would tell the inbox: $repository@${sha:0:7} ($reason)"
+    return
+  fi
+  env -u CLAUDE_CODE_BRIDGE_SESSION_ID -u HERDR_PANE_ID \
+    navette post --key "stuck:ci:$repository:$branch" --type cron --status waiting \
+    --title "CI rouge à reprendre à la main : $repository ($branch)" \
+    --description "À lancer toi-même : l'onglet ci-fix de $repository ($branch, ${sha:0:7}) n'a pas abouti et ne sera plus relancé. Checks rouges : ${checks//;/, }. Raison : $reason" \
+    --link "chart|CI rouge|https://github.com/$repository/actions/runs/${runs%%;*}" > /dev/null || return 1
+  record_keys "stuck|fix" "$keys"
+  say "$RED" "told the inbox: $repository@${sha:0:7} ($reason)"
+}
+
 main() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -172,7 +193,7 @@ main() {
 
   local kind repository branch sha target keys checks runs item extra failures=0 handled=0 status
   while IFS=$'\t' read -r kind repository branch sha target keys checks runs item extra || [[ -n "$kind" ]]; do
-    [[ "$kind" == "rerun" || "$kind" == "fix" || "$kind" == "wake" ]] || continue
+    [[ "$kind" == "rerun" || "$kind" == "fix" || "$kind" == "wake" || "$kind" == "stuck" ]] || continue
     [[ "$repository" =~ ^[a-z0-9_.-]+/[a-z0-9_.-]+$ && "$sha" =~ ^[0-9a-f]{7,40}$ ]] || continue
     [[ -n "$branch" && -n "$target" && -n "$keys" && -n "$checks" && -n "$item" && -z "$extra" ]] || continue
     status=0
@@ -180,6 +201,7 @@ main() {
       rerun) rerun_line "$repository" "$sha" "$keys" "$runs" || status=$? ;;
       fix) fix_line "$repository" "$branch" "$sha" "$target" "$keys" "$checks" "$runs" || status=$? ;;
       wake) wake_line "$repository" "$sha" "$target" "$keys" "$checks" "$runs" "$item" || status=$? ;;
+      stuck) stuck_line "$repository" "$branch" "$sha" "$keys" "$checks" "$runs" "$item" || status=$? ;;
     esac
     if [[ "$status" -eq 0 ]]; then
       handled=$((handled + 1))

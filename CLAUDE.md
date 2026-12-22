@@ -65,7 +65,7 @@ Behaviour tests exist only where a bug costs data or exposure
 (install.sh, migration, upload-assets prepare, gh-media-log purge,
 tidy-commits, agentic-review publish, review-watch and review-dispatch,
 pre-manual-review-pr media downloads,
-ci-watch and ci-dispatch,
+ci-watch and ci-dispatch, dispatch-outcomes,
 block-secrets, block-hook-bypass, block-plan-only and
 block-navette-info-handback hooks, global
 git hooks, herdr-dispatch queue, answers and VERSION bump,

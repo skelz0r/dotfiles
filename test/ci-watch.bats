@@ -125,6 +125,20 @@ prompt_of() {
   cat "$FAKE_HERDR_WORLD/agents/$1/prompts" 2> /dev/null || true
 }
 
+jobs_settled() {
+  local deadline=$((SECONDS + 30))
+  while [[ $SECONDS -lt $deadline ]]; do
+    "$REPO_ROOT/bin/herdr-dispatch" status | cut -f4 | grep -qE 'queued|sending' || return 0
+    sleep 0.3
+  done
+  echo "jobs still running: $("$REPO_ROOT/bin/herdr-dispatch" status)"
+  return 1
+}
+
+inbox_posts() {
+  stub_calls navette | grep -c '^post ' || true
+}
+
 @test "a new red on a default branch is re-run once, then opens one ci-fix tab, and is not listed again" {
   default_branch acme/app abc1234 FAILURE 4242
   run_job
@@ -242,4 +256,53 @@ prompt_of() {
   stub gh "printf 'error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n' >&2; exit 1"
   run precheck
   assert_equal "$status" 75
+}
+
+@test "a red whose ci-fix tab fails three times is told to the inbox once, then no longer listed" {
+  touch "$FAKE_HERDR_WORLD/tab_create_error"
+  default_branch acme/app abc1234 FAILURE 4242
+  run_job
+  local n
+  for n in 1 2 3; do
+    run_job
+    jobs_settled
+  done
+  assert_equal "$("$REPO_ROOT/bin/herdr-dispatch" status | cut -f4 | grep -c failed)" "3"
+  assert_equal "$(inbox_posts)" "0"
+  run_job
+  assert_equal "$(inbox_posts)" "1"
+  assert_contains "$(stub_calls navette)" "CI rouge à reprendre à la main : acme/app (main)"
+  assert_contains "$(stub_calls navette)" "https://github.com/acme/app/actions/runs/4242"
+  rm "$FAKE_HERDR_WORLD/tab_create_error"
+  run run_job
+  assert_equal "$status" 1
+  assert_equal "$(tabs_created)" ""
+}
+
+@test "a red whose ci-fix tab failed once gets another one, then is not listed again" {
+  touch "$FAKE_HERDR_WORLD/tab_create_error"
+  default_branch acme/app abc1234 FAILURE 4242
+  run_job
+  run_job
+  jobs_settled
+  rm "$FAKE_HERDR_WORLD/tab_create_error"
+  run_job
+  jobs_settled
+  assert_equal "$(tabs_created | cut -f2)" "ci-app-main"
+  run run_job
+  assert_equal "$status" 1
+  assert_equal "$(reruns | grep -c .)" "1"
+  assert_equal "$(inbox_posts)" "0"
+}
+
+@test "a red whose send left no trace is told to the inbox rather than sent twice" {
+  default_branch acme/app abc1234 FAILURE 4242
+  run_job
+  echo "fix|acme/app|abc1234|test" >> "$AGS_JOB_STATE_DIR/dispatched"
+  "$REPO_ROOT/bin/dispatch-outcomes" record 20200101000000-000000000001-0123abcd "fix|acme/app|abc1234|test"
+  run_job
+  assert_equal "$(inbox_posts)" "1"
+  assert_equal "$(tabs_created)" ""
+  run run_job
+  assert_equal "$status" 1
 }

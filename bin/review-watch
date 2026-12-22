@@ -5,6 +5,7 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MAX_PER_RUN=5
 
 usage() {
@@ -19,11 +20,18 @@ $MAX_PER_RUN, what needs a Claude tab, one TSV line each:
                                                  PR of a human other than me
   received  PR_URL  SUBMITTED_AT  KEY[,KEY...]   new reviews of humans other
                                                  than me on an open PR of mine
+  stuck     PR_URL  DATE  KEY[,KEY...]  REASON   one of these whose tab did
+                                                 not work out: to tell me
 
 KEY is what review-dispatch records once the tab is queued. A received
 review is skipped when a Claude of herdr runs on the head branch of
 its PR: navette wakes that session when its item is blocked (D44), and
 otherwise the user works there.
+
+A review whose tab failed is listed again, a few times, even when a
+Claude runs on its branch: it may be the one the failed tab left. Then
+it is listed as stuck, until review-dispatch has told me: see
+dispatch-outcomes --help.
 
 State in \$AGS_JOB_STATE_DIR: dispatched (written by review-dispatch)
 and ignored (written here through \$AGS_STAGED_STATE_DIR). The first
@@ -88,33 +96,49 @@ EOF
 }
 
 request_rows() {
-  jq -r --rawfile known "$1" '
+  jq -r --rawfile keys "$1" --argjson wanted "$2" '
     .data.viewer.login as $me
-    | ($known | split("\n")) as $seen
+    | ($keys | split("\n")) as $keys
     | .data.search.nodes[]
     | select(.url != null and (.isDraft | not) and .author.__typename != "Bot")
     | [.timelineItems.nodes[] | select(.requestedReviewer.__typename == "Team" or .requestedReviewer.login == $me) | .createdAt] as $mine
     | (if ($mine | length) > 0 then $mine else [.timelineItems.nodes[].createdAt] end | max) as $at
     | "request|\(.url)|\($at)" as $key
-    | select($at != null and ($seen | index($key) | not))
+    | select($at != null and ($keys | index($key) != null) == $wanted)
     | ["request", .url, $at, $key, "", ""]
     | @tsv'
 }
 
 received_rows() {
-  jq -r --rawfile known "$1" '
+  jq -r --rawfile keys "$1" --argjson wanted "$2" '
     .data.viewer.login as $me
-    | ($known | split("\n")) as $seen
+    | ($keys | split("\n")) as $keys
     | .data.search.nodes[]
     | select(.url != null)
     | . as $pr
     | [.reviews.nodes[]
        | select(.state != "PENDING" and .author.__typename != "Bot" and .author.login != $me and .databaseId != null)
-       | select(("review|\(.databaseId)") as $key | $seen | index($key) | not)]
+       | select(("review|\(.databaseId)") as $key | ($keys | index($key) != null) == $wanted)]
     | select(length > 0)
     | ["received", $pr.url, (map(.submittedAt) | min), (map("review|\(.databaseId)") | join(",")),
        ($pr.repository.nameWithOwner | ascii_downcase), $pr.headRefName]
     | @tsv'
+}
+
+stuck_rows() {
+  local requests="$1" received="$2" stuck="$3" kind url at keys rest
+  cut -f1 "$stuck" > "$stuck.keys"
+  {
+    printf '%s' "$requests" | request_rows "$stuck.keys" true
+    printf '%s' "$received" | received_rows "$stuck.keys" true
+  } | while IFS=$'\t' read -r kind url at keys rest; do
+    printf 'stuck\t%s\t%s\t%s\t%s\n' "$url" "$at" "$keys" \
+      "$(awk -F '\t' -v key="${keys%%,*}" '$1 == key { print $2; exit }' "$stuck")"
+  done
+}
+
+holds_retried_key() {
+  grep -qxF -f "$2" < <(printf '%s\n' "$1" | tr ',' '\n')
 }
 
 repository_of() {
@@ -142,21 +166,27 @@ main() {
   command -v gh > /dev/null || fail "gh not found"
   command -v jq > /dev/null || fail "jq not found"
 
-  local known first_run=false requests received rows ignored_now live kind url at keys repository branch
+  local known first_run=false requests received rows ignored_now live retried stuck kind url at keys repository branch
   trap 'echo "review-watch: failed at line $LINENO" >&2; exit 2' ERR
   WORK="$(mktemp -d)"
   trap 'rm -rf "$WORK"' EXIT
   known="$WORK/known"
   [[ -f "$AGS_JOB_STATE_DIR/dispatched" || -f "$AGS_JOB_STATE_DIR/ignored" ]] || first_run=true
-  { cat "$AGS_JOB_STATE_DIR/dispatched" "$AGS_JOB_STATE_DIR/ignored" 2> /dev/null || true; } | sort -u > "$known"
+  "$SCRIPT_DIR/dispatch-outcomes" settle > "$WORK/unsettled" || fail "unreadable outcomes of the previous tabs"
+  retried="$WORK/retried"
+  awk -F '\t' '$1 == "retry" { print $2 }' "$WORK/unsettled" > "$retried"
+  stuck="$WORK/stuck"
+  awk -F '\t' '$1 == "stuck" { print $2 "\t" $3 }' "$WORK/unsettled" > "$stuck"
+  { cat "$AGS_JOB_STATE_DIR/dispatched" "$AGS_JOB_STATE_DIR/ignored" 2> /dev/null || true; } \
+    | sort -u | awk 'FILENAME == ARGV[1] { retried[$0] = 1; next } !($0 in retried)' "$retried" - > "$known"
 
   requests="$(gh api graphql -f query="$(requests_query)" 2> "$WORK/gh.err")" || fail "gh: $(head -n 1 "$WORK/gh.err")"
   received="$(gh api graphql -f query="$(received_query)" 2> "$WORK/gh.err")" || fail "gh: $(head -n 1 "$WORK/gh.err")"
 
   rows="$WORK/rows"
   {
-    printf '%s' "$requests" | request_rows "$known"
-    printf '%s' "$received" | received_rows "$known"
+    printf '%s' "$requests" | request_rows "$known" false
+    printf '%s' "$received" | received_rows "$known" false
   } > "$rows"
 
   ignored_now="$WORK/ignored"
@@ -168,7 +198,7 @@ main() {
     live="$WORK/live"
     live_branches > "$live"
     while IFS=$'\t' read -r kind url at keys repository branch; do
-      if [[ "$kind" == "received" ]] && grep -qxF "$repository"$'\t'"$branch" "$live"; then
+      if [[ "$kind" == "received" ]] && grep -qxF "$repository"$'\t'"$branch" "$live" && ! holds_retried_key "$keys" "$retried"; then
         printf '%s\n' "$keys" | tr ',' '\n' >> "$ignored_now"
       else
         printf '%s\t%s\t%s\t%s\n' "$kind" "$url" "$at" "$keys"
@@ -177,13 +207,16 @@ main() {
     mv "$WORK/kept" "$rows"
   fi
 
+  sort -t $'\t' -k3,3 "$rows" | cut -f1-4 | sed -n "1,${MAX_PER_RUN}p" > "$WORK/listed"
+  [[ ! -s "$stuck" ]] || stuck_rows "$requests" "$received" "$stuck" >> "$WORK/listed"
+
   if [[ -s "$ignored_now" ]]; then
     { cat "$AGS_JOB_STATE_DIR/ignored" 2> /dev/null || true; cat "$ignored_now"; } | sort -u > "$AGS_STAGED_STATE_DIR/ignored"
   elif $first_run; then
     : > "$AGS_STAGED_STATE_DIR/ignored"
   fi
 
-  if [[ ! -s "$rows" ]]; then
+  if [[ ! -s "$WORK/listed" ]]; then
     if $first_run; then
       echo "first run: $(wc -l < "$ignored_now" | tr -d ' ') pending reviews recorded, none dispatched"
     else
@@ -191,7 +224,7 @@ main() {
     fi
     exit 1
   fi
-  sort -t $'\t' -k3,3 "$rows" | cut -f1-4 | head -n "$MAX_PER_RUN"
+  cat "$WORK/listed"
 }
 
 main "$@"

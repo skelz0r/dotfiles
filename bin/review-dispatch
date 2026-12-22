@@ -5,7 +5,8 @@
 
 set -euo pipefail
 
-HERDR_DISPATCH="${REVIEW_DISPATCH_HERDR_DISPATCH:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/herdr-dispatch}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HERDR_DISPATCH="${REVIEW_DISPATCH_HERDR_DISPATCH:-$SCRIPT_DIR/herdr-dispatch}"
 WORK_ROOT="${REVIEW_DISPATCH_WORK_ROOT:-$HOME/work}"
 TAB_NAME_LENGTH=32
 
@@ -19,11 +20,14 @@ Usage: $(basename "$0") [OPTIONS] < PROMPT
 
 Hand-off command of the ags job review-watch. Reads the rendered
 prompt on stdin, keeps only the lines review-watch printed
-(request|received, PR URL, date, keys, tab-separated) and queues one
-Claude tab per line with herdr-dispatch enqueue --new-tab:
+(request|received|stuck, PR URL, date, keys, tab-separated) and queues
+one Claude tab per line with herdr-dispatch enqueue --new-tab:
 
   request   the pre-manual-review-pr skill on the PR
   received  the review-received skill on the PR
+
+A stuck line, whose fifth column says why its tab did not work out,
+opens none: it is posted to the navette inbox, waiting for the user.
 
 The tab is named review-<repo>-<number>. Its Claude runs in the clone
 of the repository found under $WORK_ROOT (two levels deep, by the
@@ -33,9 +37,11 @@ $WORK_ROOT, in Home: a folder Claude trusts, where ~ asks again at each
 session.
 
 Each queued line has its keys appended to \$AGS_JOB_STATE_DIR/dispatched;
-a line that fails is left out, so the next run lists it again.
+a line that fails is left out, so the next run lists it again. Its job
+goes through dispatch-outcomes record, so review-watch lists it again
+when the tab fails later. A stuck line appends stuck|KEY once posted.
 
-Exit codes: 0 every line queued, 1 at least one failed, 2 usage.
+Exit codes: 0 every line handled, 1 at least one failed, 2 usage.
 
 Options:
   -h, --help  Show this help message
@@ -91,17 +97,32 @@ prompt_for() {
 }
 
 dispatch_line() {
-  local kind="$1" url="$2" at="$3" keys="$4" owner name number clone name_of_tab
+  local kind="$1" url="$2" at="$3" keys="$4" owner name number clone name_of_tab job_id key_list
   [[ "$url" =~ ^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)$ ]] || { echo "not a pull request: $url" >&2; return 1; }
   owner="${BASH_REMATCH[1]}"
   name="${BASH_REMATCH[2]}"
   number="${BASH_REMATCH[3]}"
   clone="$(clone_of "$owner/$name")"
   name_of_tab="$(tab_name "$name" "$number")"
-  prompt_for "$kind" "$url" "$at" "$keys" "$owner/$name#$number" \
-    | "$HERDR_DISPATCH" enqueue --new-tab "$name_of_tab" --cwd "${clone:-$WORK_ROOT}" > /dev/null || return 1
+  job_id="$(prompt_for "$kind" "$url" "$at" "$keys" "$owner/$name#$number" \
+    | "$HERDR_DISPATCH" enqueue --new-tab "$name_of_tab" --cwd "${clone:-$WORK_ROOT}")" || return 1
+  IFS=',' read -r -a key_list <<< "$keys"
+  "$SCRIPT_DIR/dispatch-outcomes" record "$job_id" "${key_list[@]}" || return 1
   printf '%s\n' "$keys" | tr ',' '\n' >> "$AGS_JOB_STATE_DIR/dispatched"
   say "$GREEN" "queued $name_of_tab (${clone:-$WORK_ROOT}): $kind $url"
+}
+
+stuck_line() {
+  local url="$1" keys="$2" reason="$3" reference
+  [[ "$url" =~ ^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([0-9]+)$ ]] || { echo "not a pull request: $url" >&2; return 1; }
+  reference="${BASH_REMATCH[1]}#${BASH_REMATCH[2]}"
+  env -u CLAUDE_CODE_BRIDGE_SESSION_ID -u HERDR_PANE_ID \
+    navette post --key "stuck:review:$reference" --type cron --status waiting \
+    --title "Review à lancer à la main : $reference" \
+    --description "À lancer toi-même : l'onglet de review de $reference n'a pas abouti et ne sera plus relancé. Raison : $reason" \
+    --link "page|$reference|$url/files" > /dev/null || return 1
+  printf '%s\n' "$keys" | tr ',' '\n' | sed 's/^/stuck|/' >> "$AGS_JOB_STATE_DIR/dispatched"
+  say "$RED" "told the inbox: $reference ($reason)"
 }
 
 main() {
@@ -109,18 +130,25 @@ main() {
   [[ $# -eq 0 ]] || { usage >&2; exit 2; }
   [[ -n "${AGS_JOB_STATE_DIR:-}" && -d "$AGS_JOB_STATE_DIR" ]] || { echo "review-dispatch: AGS_JOB_STATE_DIR is not a directory" >&2; exit 2; }
 
-  local kind url at keys extra failures=0 queued=0
-  while IFS=$'\t' read -r kind url at keys extra || [[ -n "$kind" ]]; do
-    [[ "$kind" == "request" || "$kind" == "received" ]] || continue
+  local kind url at keys reason extra failures=0 handled=0 status
+  while IFS=$'\t' read -r kind url at keys reason extra || [[ -n "$kind" ]]; do
+    [[ "$kind" == "request" || "$kind" == "received" || "$kind" == "stuck" ]] || continue
     [[ -n "$url" && -n "$at" && -n "$keys" && -z "$extra" ]] || continue
-    if dispatch_line "$kind" "$url" "$at" "$keys"; then
-      queued=$((queued + 1))
+    status=0
+    if [[ "$kind" == "stuck" ]]; then
+      stuck_line "$url" "$keys" "${reason:-unknown}" || status=$?
+    else
+      [[ -z "$reason" ]] || continue
+      dispatch_line "$kind" "$url" "$at" "$keys" || status=$?
+    fi
+    if [[ "$status" -eq 0 ]]; then
+      handled=$((handled + 1))
     else
       say "$RED" "failed: $kind $url" >&2
       failures=$((failures + 1))
     fi
   done
-  echo "$queued queued, $failures failed"
+  echo "$handled handled, $failures failed"
   [[ "$failures" -eq 0 ]] || exit 1
 }
 

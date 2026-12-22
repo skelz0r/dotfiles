@@ -25,6 +25,7 @@ setup() {
   *review-requested*) jq '{data: {viewer: {login: \"me\"}, search: {nodes: .}}}' '$BATS_TEST_TMPDIR/requests' ;;
   *) jq '{data: {viewer: {login: \"me\"}, search: {nodes: .}}}' '$BATS_TEST_TMPDIR/received' ;;
 esac"
+  stub navette
   touch "$AGS_JOB_STATE_DIR/ignored"
   mkdir -p "$HOME/work"
 }
@@ -111,6 +112,20 @@ wait_for_tabs() {
   done
   echo "timed out waiting for $1 tabs: $(tabs_created)"
   return 1
+}
+
+jobs_settled() {
+  local deadline=$((SECONDS + 30))
+  while [[ $SECONDS -lt $deadline ]]; do
+    "$REPO_ROOT/bin/herdr-dispatch" status | cut -f4 | grep -qE 'queued|sending' || return 0
+    sleep 0.3
+  done
+  echo "jobs still running: $("$REPO_ROOT/bin/herdr-dispatch" status)"
+  return 1
+}
+
+inbox_posts() {
+  stub_calls navette | grep -c '^post ' || true
 }
 
 @test "a review request on a clone that has a workspace opens a triage tab there, in the clone" {
@@ -227,4 +242,87 @@ wait_for_tabs() {
   assert_equal "$(tabs_created)" ""
   run precheck
   assert_equal "$status" 1
+}
+
+@test "a request whose tab failed is handed over again, and its Claude gets it once" {
+  export HERDR_DISPATCH_START_TIMEOUT_MS=8000
+  echo agent_not_ready > "$FAKE_HERDR_WORLD/start_error"
+  request https://github.com/far/away/pull/5 2026-11-20T10:00:00Z
+  run_job
+  jobs_settled
+  rm "$FAKE_HERDR_WORLD/start_error"
+  echo idle > "$FAKE_HERDR_WORLD/agents/review-away-5/status"
+  run_job
+  jobs_settled
+  assert_equal "$(prompt_of review-away-5 | grep -c 'pre-manual-review-pr')" "1"
+  run run_job
+  assert_equal "$status" 1
+  assert_equal "$(tabs_created | grep -c .)" "1"
+  assert_equal "$(inbox_posts)" "0"
+}
+
+@test "a request whose tab fails three times is told to the inbox once and opens no other tab" {
+  touch "$FAKE_HERDR_WORLD/tab_create_error"
+  request https://github.com/far/away/pull/5 2026-11-20T10:00:00Z
+  local n
+  for n in 1 2 3; do
+    run_job
+    jobs_settled
+  done
+  assert_equal "$(inbox_posts)" "0"
+  run_job
+  assert_equal "$(inbox_posts)" "1"
+  assert_contains "$(stub_calls navette)" "--status waiting --title Review à lancer à la main : far/away#5"
+  assert_contains "$(stub_calls navette)" "3 tabs failed, the last one: tab create"
+  rm "$FAKE_HERDR_WORLD/tab_create_error"
+  run run_job
+  assert_equal "$status" 1
+  assert_equal "$(inbox_posts)" "1"
+  assert_equal "$(tabs_created)" ""
+}
+
+@test "a request that may have reached its Claude is told to the inbox, never sent again" {
+  request https://github.com/far/away/pull/5 2026-11-20T10:00:00Z
+  run_job
+  jobs_settled
+  local job
+  job="$(echo "$HERDR_DISPATCH_STATE_DIR"/jobs/*)"
+  printf 'interrupted while sending: Claude may already have received this request' > "$job/error"
+  printf failed > "$job/state"
+  run_job
+  assert_equal "$(inbox_posts)" "1"
+  assert_contains "$(stub_calls navette)" "may have reached a Claude"
+  run run_job
+  assert_equal "$status" 1
+  assert_equal "$(tabs_created | grep -c .)" "1"
+}
+
+@test "a request still queued after hours is told to the inbox, one queued lately is not" {
+  local key="request|https://github.com/far/away/pull/5|2026-11-20T10:00:00Z" recent old="20200101000000-000000000001-0123abcd"
+  recent="$(date -u +%Y%m%d%H%M%S)-000000000002-0123abcd"
+  request https://github.com/far/away/pull/5 2026-11-20T10:00:00Z
+  echo "$key" > "$AGS_JOB_STATE_DIR/dispatched"
+  export DISPATCH_OUTCOMES_HERDR_DISPATCH="$STUB_DIR/herdr-dispatch"
+  stub herdr-dispatch "printf '$old\tw1\treview-away-5\tqueued\t\t\tsend\n$recent\tw1\treview-away-5\tqueued\t\t\tsend\n'"
+  "$REPO_ROOT/bin/dispatch-outcomes" record "$recent" "$key"
+  run precheck
+  assert_equal "$status" 1
+  rm "$AGS_JOB_STATE_DIR/jobs"
+  "$REPO_ROOT/bin/dispatch-outcomes" record "$old" "$key"
+  run precheck
+  assert_equal "$status" 0
+  assert_contains "$output" "still queued after 3 h"
+}
+
+@test "a review whose failed tab left a Claude on the branch is handed over again, not taken for my own work" {
+  export HERDR_DISPATCH_START_TIMEOUT_MS=8000
+  clone acme acme/app feature/fix
+  echo agent_not_ready > "$FAKE_HERDR_WORLD/start_error"
+  review https://github.com/acme/app/pull/40 9001 2026-11-21T10:00:00Z feature/fix
+  run_job
+  jobs_settled
+  real_path "$HOME/work/acme" > "$FAKE_HERDR_WORLD/agents/review-app-40/cwd"
+  run precheck
+  assert_equal "$status" 0
+  assert_equal "$(cut -f1,4 <<< "$output")" "received	review|9001"
 }

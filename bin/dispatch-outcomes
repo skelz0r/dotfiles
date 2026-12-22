@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+#
+# dispatch-outcomes - Follow the tabs queued by review-dispatch and ci-dispatch until they are sent
+#
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HERDR_DISPATCH="${DISPATCH_OUTCOMES_HERDR_DISPATCH:-$SCRIPT_DIR/herdr-dispatch}"
+MAX_ATTEMPTS=3
+WAITING_ALERT_HOURS=3
+
+usage() {
+  cat << EOF
+Usage: $(basename "$0") record JOB_ID KEY...
+       $(basename "$0") settle
+
+Queuing a tab with herdr-dispatch says nothing of its opening, which
+comes later, in the background. review-dispatch and ci-dispatch record
+the job of each key they hand over; review-watch and ci-watch settle
+them at the next run, so a key whose tab failed is listed again.
+
+Commands:
+  record  Append the job of each KEY to \$AGS_JOB_STATE_DIR/jobs
+  settle  Read the jobs in herdr-dispatch status, keep their final
+          outcome in \$AGS_STAGED_STATE_DIR/outcomes, and print the keys
+          that need something, as TSV:
+
+    retry  KEY          its last tab failed before the prompt went out,
+                        fewer than $MAX_ATTEMPTS times: hand it over again
+    stuck  KEY  REASON  not to hand over again, the user has to know:
+                        $MAX_ATTEMPTS tabs failed; or the prompt may have reached
+                        a Claude, a second one would do the work twice;
+                        or it waits for more than $WAITING_ALERT_HOURS h
+
+A stuck key is printed until "stuck|KEY" is in
+\$AGS_JOB_STATE_DIR/dispatched, written once the user was told. A key
+handed over before this script existed has no job and is left alone.
+
+Exit codes: 0 ok, 1 herdr-dispatch status unreadable, 2 usage.
+
+Options:
+  -h, --help  Show this help message
+EOF
+}
+
+fail() {
+  echo "dispatch-outcomes: $2" >&2
+  exit "$1"
+}
+
+hours_ago() {
+  date -u -v-"$1"H +%Y%m%d%H%M%S 2> /dev/null || date -u -d "$1 hours ago" +%Y%m%d%H%M%S
+}
+
+record() {
+  local job_id="$1" key
+  shift
+  for key in "$@"; do
+    printf '%s\t%s\n' "$job_id" "$key" >> "$AGS_JOB_STATE_DIR/jobs"
+  done
+}
+
+settle_jobs() {
+  : > "$1"
+  awk -F '\t' -v outcomes="$1" -v max="$MAX_ATTEMPTS" -v hours="$WAITING_ALERT_HOURS" -v late="$(hours_ago "$WAITING_ALERT_HOURS")" '
+    function stuck(key, why) {
+      if (!(("stuck|" key) in told)) print "stuck\t" key "\t" substr(why, 1, 200)
+    }
+    FILENAME == ARGV[1] { outcome[$1] = $2; reason[$1] = $3; print > outcomes; next }
+    FILENAME == ARGV[2] { state[$1] = $4; error[$1] = $5; next }
+    FILENAME == ARGV[3] { told[$0] = 1; next }
+    !($1 in outcome) {
+      if (!($1 in state)) {
+        outcome[$1] = "unsure"
+        reason[$1] = "no trace left of its send"
+      } else if (state[$1] == "sent") {
+        outcome[$1] = "sent"
+      } else if (state[$1] == "failed") {
+        outcome[$1] = error[$1] ~ /^(prompt:|interrupted while sending)/ ? "unsure" : "failed"
+        reason[$1] = error[$1]
+      }
+      if ($1 in outcome) print $1 "\t" outcome[$1] "\t" reason[$1] > outcomes
+    }
+    {
+      if (!($2 in last)) keys[++count] = $2
+      last[$2] = $1
+      if ($1 in outcome && outcome[$1] == "failed") failures[$2]++
+    }
+    END {
+      for (i = 1; i <= count; i++) {
+        key = keys[i]
+        job = last[key]
+        if (!(job in outcome)) {
+          if (substr(job, 1, 14) < late) stuck(key, "still queued after " hours " h: its Claude is busy, or blocked on a question")
+        } else if (outcome[job] == "failed" && failures[key] < max) {
+          print "retry\t" key
+        } else if (outcome[job] == "failed") {
+          stuck(key, failures[key] " tabs failed, the last one: " reason[job])
+        } else if (outcome[job] == "unsure") {
+          stuck(key, "the request may have reached a Claude: " reason[job])
+        }
+      }
+    }' "$2" "$3" "$4" "$5"
+}
+
+settle() {
+  local jobs="$AGS_JOB_STATE_DIR/jobs"
+  [[ -n "${AGS_STAGED_STATE_DIR:-}" && -d "$AGS_STAGED_STATE_DIR" ]] || fail 2 "AGS_STAGED_STATE_DIR is not a directory"
+  [[ -s "$jobs" ]] || return 0
+  WORK="$(mktemp -d)"
+  trap 'rm -rf "$WORK"' EXIT
+  cat "$AGS_JOB_STATE_DIR/outcomes" > "$WORK/known" 2> /dev/null || true
+  cat "$AGS_JOB_STATE_DIR/dispatched" > "$WORK/dispatched" 2> /dev/null || true
+  cp "$jobs" "$WORK/jobs"
+  "$HERDR_DISPATCH" status > "$WORK/status" || fail 1 "herdr-dispatch status failed"
+  settle_jobs "$AGS_STAGED_STATE_DIR/outcomes" "$WORK/known" "$WORK/status" "$WORK/dispatched" "$WORK/jobs"
+}
+
+main() {
+  case "${1:-}" in
+    -h | --help) usage; exit 0 ;;
+    record | settle) ;;
+    *) usage >&2; exit 2 ;;
+  esac
+  [[ -n "${AGS_JOB_STATE_DIR:-}" && -d "$AGS_JOB_STATE_DIR" ]] || fail 2 "AGS_JOB_STATE_DIR is not a directory"
+  if [[ "$1" == "record" ]]; then
+    [[ $# -ge 3 ]] || { usage >&2; exit 2; }
+    shift
+    record "$@"
+  else
+    [[ $# -eq 1 ]] || { usage >&2; exit 2; }
+    settle
+  fi
+}
+
+main "$@"

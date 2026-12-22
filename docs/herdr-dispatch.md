@@ -63,7 +63,10 @@ end:
 2. `workspace_id`
 3. `agent`: a `-main`, a pane id (`w1:p2`) or a tab name
 4. `state`: `queued`, `sending`, `sent` or `failed`
-5. `error`: why it failed, empty otherwise
+5. `error`: why it failed, empty otherwise. Starting with `prompt:` or
+   `interrupted while sending`, the prompt may have reached the Claude:
+   sending it again may run it twice. Any other error of a new tab came
+   before the prompt
 6. `answered`: `answered` once `answer` ran, empty otherwise
 7. `kind`: `send` or `start`
 

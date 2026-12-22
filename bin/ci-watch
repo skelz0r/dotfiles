@@ -5,6 +5,7 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MAX_FIXES_PER_RUN=3
 WINDOW_DAYS="${CI_WATCH_WINDOW_DAYS:-30}"
 CONFIG_FILE="${CI_WATCH_CONFIG:-$HOME/.config/ci-watch/repos}"
@@ -24,6 +25,10 @@ ci-dispatch, one TSV line each:
          $MAX_FIXES_PER_RUN per run, the rest at the next one)
   wake   red pull request whose branch a Claude of herdr works on, in
          a worktree: post on that work's navette item ITEM
+  stuck  red whose ci-fix tab did not work out: tell me, ITEM says why
+
+A fix whose tab failed is listed again, a few times, then as stuck
+until ci-dispatch has told me: see dispatch-outcomes --help.
 
 TARGET is the pull request URL, or - for the default branch. KEYS are
 REPO|SHA|CHECK, joined by ";", what ci-dispatch records once handled.
@@ -243,6 +248,10 @@ seen() {
   grep -qxF "$1" "$2"
 }
 
+stuck_reason() {
+  awk -F '\t' -v key="$1" '$1 == "stuck" && $2 == key { print $3; exit }' "$WORK/unsettled"
+}
+
 record_history() {
   local file="$HISTORY_DIR/$1" line="$2"
   mkdir -p "$HISTORY_DIR"
@@ -263,7 +272,7 @@ main() {
   command -v gh > /dev/null || fail "gh not found"
   command -v jq > /dev/null || fail "jq not found"
 
-  local now first_run=false known repositories commits rows live ignored_now red_since
+  local now first_run=false known retried retrying stuck_keys key_reason reason repositories commits rows live ignored_now red_since
   local state repository branch sha target committed checks runs keys check key item red_at login unreadable="" fixes=0
   trap 'echo "ci-watch: failed at line $LINENO" >&2; exit 2' ERR
   WORK="$(mktemp -d)"
@@ -271,7 +280,11 @@ main() {
   now="$(date -u +%s)"
   known="$WORK/known"
   [[ -f "$AGS_JOB_STATE_DIR/dispatched" || -f "$AGS_JOB_STATE_DIR/ignored" ]] || first_run=true
-  { cat "$AGS_JOB_STATE_DIR/dispatched" "$AGS_JOB_STATE_DIR/ignored" 2> /dev/null || true; } | sort -u > "$known"
+  "$SCRIPT_DIR/dispatch-outcomes" settle > "$WORK/unsettled" || fail "unreadable outcomes of the previous tabs"
+  retried="$WORK/retried"
+  awk -F '\t' '$1 == "retry" { print $2 }' "$WORK/unsettled" > "$retried"
+  { cat "$AGS_JOB_STATE_DIR/dispatched" "$AGS_JOB_STATE_DIR/ignored" 2> /dev/null || true; } \
+    | sort -u | awk 'FILENAME == ARGV[1] { retried[$0] = 1; next } !($0 in retried)' "$retried" - > "$known"
 
   graphql "$(pulls_query)" "$WORK/pulls.json"
   login="$(jq -r '.data.viewer.login // empty' "$WORK/pulls.json")"
@@ -324,12 +337,23 @@ main() {
       printf '%s\t%s\n' "$repository" "$committed" >> "$red_since"
     fi
     keys=""
+    retrying=false
+    stuck_keys=""
     while IFS= read -r check; do
       key="$repository|$sha|$check"
+      key_reason="$(stuck_reason "fix|$key")"
+      if [[ -n "$key_reason" ]]; then
+        stuck_keys="${stuck_keys:+$stuck_keys;}$key"
+        reason="$key_reason"
+      fi
+      ! seen "fix|$key" "$retried" || retrying=true
       if ! seen "$key" "$known" && ! seen "fix|$key" "$known" && ! seen "wake|$key" "$known"; then
         keys="${keys:+$keys;}$key"
       fi
     done < <(printf '%s\n' "$checks" | tr ';' '\n')
+    if [[ -n "$stuck_keys" ]]; then
+      printf 'stuck\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$repository" "$branch" "$sha" "$target" "$stuck_keys" "$checks" "$runs" "$reason" >> "$rows"
+    fi
     [[ -n "$keys" ]] || continue
     if $first_run; then
       printf '%s\n' "$keys" | tr ';' '\n' >> "$ignored_now"
@@ -343,7 +367,8 @@ main() {
       live="$WORK/live"
       live_branches > "$live"
     fi
-    item="$(live_item_for "$repository" "$branch" "$target" "$live")"
+    item=""
+    $retrying || item="$(live_item_for "$repository" "$branch" "$target" "$live")"
     if [[ "$item" == "-" ]]; then
       printf '%s\n' "$keys" | tr ';' '\n' >> "$ignored_now"
     elif [[ -n "$item" ]]; then
