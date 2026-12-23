@@ -12,8 +12,11 @@ but URLs are guessable. A protected folder shows a page with a single
 password field for everything below it, subfolders included; once typed,
 a cookie keeps it unlocked for 30 days. A direct link ending in
 `#k=<password>` unlocks it without typing. On the server, the folder holds
-`.keys/<sha256 of the password>`; the nearest `.keys` wins, down to 3
-folder levels.
+`.keys/<sha256 of the password>/<token>`, 32 random hex characters kept
+when the same password is published again; the nearest `.keys` wins,
+down to 3 folder levels. The page trades the password for the token at
+`/.unlock/`, rate-limited per address, and the cookie
+`assets_access=<sha256>-<token>` opens the folder.
 
 Clients on the tailnet (`geo $tailnet_client` in
 `/etc/nginx/conf.d/tailnet.conf`) skip the password: from this machine a
@@ -157,9 +160,9 @@ scripts/publish.sh <folder> <stage>
 ```
 
 Sets or removes the password, uploads with `upload-assets`, checks every
-URL answers HTTP 200 with the key, and that one anonymous request per
-folder is locked out (401, or 429 once nginx rate limits the unlock
-page that only locked requests reach), deletes the
+URL answers HTTP 200 with the key, that one anonymous request per
+folder is locked out (401) and, for a new password, that its access
+cookie opens the folder from outside the tailnet, deletes the
 staging dir on success and keeps it on failure for a retry. The
 anonymous request goes from the server to its public address, outside
 the tailnet. Prints the access, with the password and the direct link
