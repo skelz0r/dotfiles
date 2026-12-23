@@ -29,6 +29,8 @@ Load `navette-inbox`. Key `ci:<repo name>:<pr-N or branch>`, type
 `bugfix`, title « CI rouge : <repo> <branch or #N> », `--status info`.
 Read it first with `navette show` when it exists: its description holds
 the fixes already tried on this check (the circuit breaker, step 6).
+Link the red run, not the pull request: its own item may track it
+(« Posting a blocker », step 3).
 
 ## 1. Still red?
 
@@ -67,9 +69,9 @@ that base, does it reproduce locally), then pick one class:
   fix the default branch (step 4), then rebase the pull request.
 - **Infrastructure or third party**: runner, service image, unpinned
   CDN asset, external API, expired secret, GitHub outage. Do not patch
-  around it: post the item `blocked` (a third party must act) or
-  `waiting` (the user must, e.g. renew a secret), saying who and what in
-  its first line, and stop.
+  around it: post it `blocked` (a third party must act) or `waiting`
+  (the user must, e.g. renew a secret) as « Posting a blocker » says,
+  and stop.
 - **CI environment different from the machines**: the code is fine
   where it runs for real, the runner differs (macOS `/bin/bash` 3.2
   instead of the Homebrew bash, a tool version, GNU vs BSD flags, a
@@ -81,6 +83,50 @@ A test that breaks without any intended change of behaviour: say whether
 the test or the code is wrong, with the evidence, never adapt the test
 silently. A test that only mirrors the implementation: propose deleting
 it rather than repairing it.
+
+### Posting a blocker
+
+Whoever must act, and what they must do, comes first. Where it goes
+depends on what the cause blocks:
+
+- **The whole repository or account** (billing, quota, runner, outage,
+  expired secret), whatever the branch: one item per cause, never one
+  per red. GitHub billing once blocked six pull requests of a
+  repository in five hours and left six items for a single action. Key
+  `ci:<repo name>:infra-<cause>` (`infra-github-billing`), no template,
+  first link a red run. Look for it before creating it:
+
+  ```bash
+  navette items --json --key-prefix ci:<repo name>:infra- | jq -r '.[] | [.identifier, .key, .status] | @tsv'
+  ```
+
+  Not `done`: read it with `navette show` and, if the cause is the
+  same, repost its key with this red added to the list in its
+  description (a post replaces the description), pull requests as bare
+  `#N`. When `waiting`, offer
+  `--option "C'est réglé : relance les CI"`: the click re-runs the
+  failed jobs of every red listed, then step 5. Then post the item of
+  step 0 `done`, its description naming the shared item.
+- **This pull request only** (that includes the circuit breaker, step
+  6): on the item of step 0, or the session's own. First see which item
+  tracks the pull request:
+
+  ```bash
+  navette search <pull request URL>
+  ```
+
+  - None, or the one you post on: the pull request as first `--link`,
+    the run next, and `--template pr` with the blocker as an open
+    `conditions` point, key `ci-<check>`: who and what in `text`, the
+    evidence in `body`, the run in `url`. Keep the conditions already
+    there: a list given is its full state. Repost the point
+    `"state": "done"` once they acted.
+  - Another item: never link the pull request nor pass it to `--pr`,
+    that takes it from its item with its proofs and reviews. No
+    template, the run as first link, that item's identifier and `#N` in
+    the description. The other item already shows the red CI.
+- **The default branch only**: the item of step 0, no template, the run
+  as first link.
 
 ## 4. Fix
 
@@ -121,9 +167,10 @@ step 2 on the new run.
 
 Record each fix pushed in the description of the item (« Tentative 1 :
 <sha>, <cause supposée> »). After two fixes still red on the same check,
-stop: post the item `--status waiting`, first line « 2 corrections
-encore rouges sur <check> : à toi de trancher », then the attempts and
-what the log says now. Never push a third fix on your own.
+stop: post the item `--status waiting` as « Posting a blocker » (step 3)
+says, the condition or else the first line being « 2 corrections encore
+rouges sur <check> : à toi de trancher », and the attempts with what the
+log says now in the description. Never push a third fix on your own.
 
 ## Report
 
