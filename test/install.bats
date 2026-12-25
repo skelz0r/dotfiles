@@ -99,6 +99,28 @@ backup_files() {
   assert_missing "$HOME/.claude-superdocu/.claude.json" "$HOME/.claude-superdocu/projects"
 }
 
+@test "Antigravity keeps all its prompt history and its other settings, after a backup" {
+  local settings="$HOME/.gemini/antigravity-cli/settings.json"
+  mkdir -p "$(dirname "$settings")"
+  echo '{"trustedWorkspaces":["/work/app"]}' > "$settings"
+
+  run install
+  assert_equal "$status" 0
+  assert_equal "$(jq -c . "$settings")" '{"trustedWorkspaces":["/work/app"],"historySize":-1}'
+  assert_equal "$(cat $(backup_files))" '{"trustedWorkspaces":["/work/app"]}'
+}
+
+@test "unreadable Antigravity settings are left alone" {
+  local settings="$HOME/.gemini/antigravity-cli/settings.json"
+  mkdir -p "$(dirname "$settings")"
+  echo '{broken' > "$settings"
+
+  run install
+  assert_equal "$status" 0
+  assert_contains "$output" "not valid JSON"
+  assert_equal "$(cat "$settings")" '{broken'
+}
+
 @test "Claude keeps its transcripts more than six months" {
   jq -e '.cleanupPeriodDays > 184' "$REPO_ROOT/claude/managed-settings.json" > /dev/null
 }

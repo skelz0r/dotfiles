@@ -107,6 +107,32 @@ safe_symlink() {
   success "Linked $target"
 }
 
+keep_antigravity_prompt_history() {
+  local settings="$HOME/.gemini/antigravity-cli/settings.json"
+  local current="{}"
+  local updated
+
+  if ! command -v jq &> /dev/null; then
+    warn "jq missing, Antigravity prompt history not configured"
+    return 0
+  fi
+
+  [[ -s "$settings" ]] && current="$(cat "$settings")"
+  if ! updated="$(jq '.historySize = -1' <<< "$current")"; then
+    warn "$settings is not valid JSON, left alone"
+    return 0
+  fi
+  [[ "$(jq '.historySize' <<< "$current")" == "-1" ]] && return 0
+
+  backup_file "$settings"
+  if dry "set historySize to -1 in $settings"; then
+    return 0
+  fi
+
+  mkdir -p "$(dirname "$settings")"
+  printf '%s\n' "$updated" > "$settings"
+}
+
 copy_file() {
   local source="$1"
   local target="$2"
@@ -285,6 +311,11 @@ log "Installing Codex config files..."
 ensure_dir "$HOME/.codex"
 safe_symlink "$DOTFILES_DIR/claude/CLAUDE.md" "$HOME/.codex/AGENTS.md"
 success "Codex config installed"
+
+# Step 6b bis: Antigravity config
+log "Installing Antigravity config..."
+keep_antigravity_prompt_history
+success "Antigravity config installed"
 
 # Step 6c: Agents skills
 log "Installing agents skills..."
