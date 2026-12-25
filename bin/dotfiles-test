@@ -58,8 +58,9 @@ Options:
   --changed BASE  Run only the tests of the files changed since BASE
   --plan          With --changed, print what would run and why, then exit
   -v, --verbose   Show the output of every bats test, not only failures
-  -j, --jobs N    Run N bats tests at once (default: CPU count, or
-                  DOTFILES_TEST_JOBS; 1 without GNU parallel)
+  -j, --jobs N    Run N bats tests at once (default: DOTFILES_TEST_JOBS,
+                  else the weight of the ci-slot step it runs in, else
+                  the CPU count; 1 without GNU parallel)
   -h, --help      Show this help message
 
 Requires bats-core and shellcheck (brew bundle), python3, and the
@@ -305,7 +306,7 @@ cpu_count() {
 }
 
 if command -v parallel > /dev/null; then
-  JOBS="${JOBS:-$(cpu_count)}"
+  JOBS="${JOBS:-${CI_SLOT_WEIGHT:-$(cpu_count)}}"
 elif [[ "${JOBS:-1}" -gt 1 ]]; then
   warn "GNU parallel is missing (brew install parallel): bats runs serially"
   JOBS=1
