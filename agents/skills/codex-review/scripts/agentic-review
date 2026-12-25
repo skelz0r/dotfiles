@@ -11,6 +11,7 @@ import sys
 import zlib
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 COMMENT_MARKER = "<!-- agentic-review -->"
 STATE_OPEN = "<!-- agentic-review-state"
@@ -232,7 +233,7 @@ def find_pull_request(selector):
 
 
 def current_login():
-    return gh("api", "user", "--jq", ".login").strip()
+    return gh("api", "user", "--cache", "1h", "--jq", ".login").strip()
 
 
 def find_comment(pull, login):
@@ -320,15 +321,26 @@ def default_base_ref(pull):
     raise Failure("cannot guess the base branch: pass --base")
 
 
-def refresh_base(base_ref):
+def github_tip(pull, branch):
+    if not pull:
+        return None
+    result = run(["gh", "api", f"repos/{pull['repo']}/git/ref/heads/{quote(branch)}", "--jq", ".object.sha"], check=False)
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def refresh_base(base_ref, pull=None):
     remote, _, branch = base_ref.partition("/")
-    if branch:
-        git("fetch", "--quiet", remote, branch, check=False)
+    if not branch:
+        return
+    known = git("rev-parse", "--verify", "--quiet", f"refs/remotes/{base_ref}", check=False).strip()
+    if known and remote == "origin" and known == github_tip(pull, branch):
+        return
+    git("fetch", "--quiet", remote, branch, check=False)
 
 
 def resolve_base(args, pull=None):
     base_ref = args.base or default_base_ref(pull)
-    refresh_base(base_ref)
+    refresh_base(base_ref, pull)
     return git("merge-base", base_ref, "HEAD").strip()
 
 

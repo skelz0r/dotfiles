@@ -67,6 +67,54 @@ review_branch() {
   assert_equal "$(write_calls)" ""
 }
 
+base_on_github() {
+  export MOCK_BASE_TIP="$1"
+  stub gh 'case "$*" in
+  "pr view --json"*)
+    printf "{\"number\":12,\"url\":\"https://github.com/acme/app/pull/12\",\"author\":{\"login\":\"me\"},\"headRefOid\":\"%s\",\"baseRefName\":\"main\",\"state\":\"OPEN\"}\n" "$(git rev-parse HEAD)" ;;
+  "api repos/acme/app/git/ref/heads/main"*) [ -n "$MOCK_BASE_TIP" ] || exit 1; echo "$MOCK_BASE_TIP" ;;
+  "api user"*) echo me ;;
+  *) cat > /dev/null ;;
+esac'
+}
+
+base_moves_on_origin() {
+  git clone -q --bare . "$BATS_TEST_TMPDIR/origin.git"
+  git remote add origin "$BATS_TEST_TMPDIR/origin.git"
+  git fetch -q origin
+  git switch -q main
+  sed -i.bak 's/^25$/twenty-five/' b.txt && rm b.txt.bak
+  git commit -qam "Spell twenty-five"
+  NEW_TIP="$(git rev-parse HEAD)"
+  git push -q "$BATS_TEST_TMPDIR/origin.git" main
+  git reset -q --hard HEAD~1
+  git switch -q feature
+}
+
+@test "a base that moved on GitHub is fetched before the diff is read" {
+  base_moves_on_origin
+  base_on_github "$NEW_TIP"
+
+  "$AGENTIC_REVIEW" start --reviewer Codex --scope "whole branch" > /dev/null
+  assert_equal "$(git rev-parse origin/main)" "$NEW_TIP"
+}
+
+@test "a base already at GitHub's tip is not fetched again" {
+  base_moves_on_origin
+  base_on_github "$(git rev-parse origin/main)"
+
+  "$AGENTIC_REVIEW" start --reviewer Codex --scope "whole branch" > /dev/null
+  assert_equal "$(git rev-parse main)" "$(git rev-parse origin/main)"
+}
+
+@test "a base GitHub does not answer for is fetched too" {
+  base_moves_on_origin
+  base_on_github ""
+
+  "$AGENTIC_REVIEW" start --reviewer Codex --scope "whole branch" > /dev/null
+  assert_equal "$(git rev-parse origin/main)" "$NEW_TIP"
+}
+
 @test "a dry run posts nothing" {
   review_branch
 
