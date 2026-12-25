@@ -179,3 +179,38 @@ ci_run() {
   [ "$tests" = "$(printf 'Inbox shows the item\nSame inputs')" ]
   echo "$output" | ruby -rjson -e 'p = JSON.parse($stdin.read).first; exit(p["failed_only_by_flaky"] == 2 && p["core_hours_failed_only_by_flaky"] == 2.0 ? 0 : 1)'
 }
+
+worktree_session() {
+  local worktree="$1" name="$2" folder
+  folder="$WORKFLOW_METRICS_CLAUDE_DIR/$(tr -c '[:alnum:]\n' '-' <<< "$worktree")"
+  mkdir -p "$folder"
+  TRANSCRIPT="$folder/$name.jsonl"
+  : > "$TRANSCRIPT"
+  human "Fais le sujet"
+  tool Bash '{"command":"git push"}'
+  sed -i.bak "s#\"cwd\":\"/work/app\"#\"cwd\":\"$worktree\"#" "$TRANSCRIPT"
+  rm "$TRANSCRIPT.bak"
+}
+
+frozen() {
+  jq -cS 'del(.snapshot_at)' "$WORKFLOW_METRICS_STATE_DIR/topics.jsonl"
+}
+
+@test "snapshot freezes the same measures whether it reads one topic or all of them" {
+  transcript launcher
+  tool Bash '{"command":"dclaude --brief-file /tmp/b worktrees/topic"}'
+  worktree_session /work/app/worktrees/topic s1
+  worktree_session /work/app/worktrees/topic-suite s2
+  worktree_session /work/app/worktrees/unrelated s3
+
+  run -0 "$REPO_ROOT/bin/workflow-metrics" snapshot /work/app/worktrees/topic
+  local from_all
+  from_all="$(frozen)"
+  [ -f "$WORKFLOW_METRICS_STATE_DIR/rates.json" ]
+  rm -r "$WORKFLOW_METRICS_STATE_DIR/topics.jsonl" "$WORKFLOW_METRICS_STATE_DIR/cache"
+
+  run -0 "$REPO_ROOT/bin/workflow-metrics" snapshot /work/app/worktrees/topic
+  assert_equal "$(frozen)" "$from_all"
+  assert_equal "$(jq -r .name <<< "$from_all")" topic
+  assert_equal "$(find "$WORKFLOW_METRICS_STATE_DIR/cache/claude" -type f | wc -l | tr -d ' ')" 3
+}

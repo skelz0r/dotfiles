@@ -31,6 +31,8 @@ module WorkflowMetrics
   CACHE_DIR = File.join(STATE_DIR, 'cache')
   HISTORY_FILE = File.join(STATE_DIR, 'topics.jsonl')
   REJECTED_FILE = File.join(STATE_DIR, 'rejected.jsonl')
+  RATES_FILE = File.join(STATE_DIR, 'rates.json')
+  RATES_SECONDS = 86_400
   REJECTION_SECONDS = 90 * 86_400
   CACHE_VERSION = 6
 
@@ -63,6 +65,7 @@ module WorkflowMetrics
   WAITING = /--status[ =]["']?waiting/
   PR_LINK = %r{/pull/\d+|["']pr\||--link\s+["']?\$\{?PR}
   LAUNCH = /dclaude\s+--brief-file/
+  RAW_LAUNCH = /dclaude(?:\s|\\[nrtf]|\\u00[0-9a-f]{2})+--brief-file/n
   LAUNCHED_NAME = [
     %r{(?:setup_worktree|worktree-setup|setup-worktree)\S*\s+["']?([A-Za-z0-9._-]+)},
     %r{worktrees/([A-Za-z0-9._-]+)},
@@ -751,11 +754,63 @@ module WorkflowMetrics
     launches = sessions.flat_map { |session| session['launches'] || [] }
     worktree_sessions = sessions.select { |session| session['events'] }
     rates = global_rates(worktree_sessions)
+    write_rates(rates)
     codex = codex_runs
     worktree_sessions.group_by { |session| session['cwd'][WORKTREE_ROOT, 1] }.filter_map do |root, group|
       topic = Topic.new(root, group, launches, codex, rates)
       topic if topic.started_at
     end
+  end
+
+  def topic_at(path)
+    root = path.chomp('/')
+    return nil unless root.start_with?('/') && root[WORKTREE_ROOT, 1] == root
+
+    sessions = sessions_of(root)
+    rates = recent_rates
+    return nil if sessions.empty? || rates.nil? || missing_rate?(sessions, rates)
+
+    started_at = Topic.new(root, sessions, [], [], rates).started_at
+    started_at && Topic.new(root, sessions, launches_of(root, started_at), codex_runs, rates)
+  end
+
+  def sessions_of(root)
+    folder = root.gsub(/[^A-Za-z0-9]/, '-')
+    paths = session_files.select { |path| File.basename(File.dirname(path)).start_with?(folder) }
+    paths.map { |path| parse_session(path) }.select { |session| session['events'] && session['cwd'][WORKTREE_ROOT, 1] == root }
+  end
+
+  def missing_rate?(sessions, rates)
+    sessions.any? { |session| (session_weights(session).keys - rates.keys).any? }
+  end
+
+  def launches_of(root, started_at)
+    name = File.basename(root)
+    session_files.select { |path| active_between?(path, started_at - SETUP_MAX_SECONDS, started_at) && launches?(path, name) }
+                 .flat_map { |path| parse_session(path)['launches'] || [] }
+  end
+
+  def active_between?(path, from, to)
+    return false if File.mtime(path).to_f < from
+
+    first = File.foreach(path).lazy.filter_map { |line| line.scrub[/"timestamp":"([^"]+)"/, 1] }.first
+    first.nil? || epoch(first).to_f <= to
+  end
+
+  def launches?(path, name)
+    content = File.binread(path)
+    content.include?('--brief-file') && content.include?(name.b) && content.match?(RAW_LAUNCH)
+  end
+
+  def recent_rates
+    read_cache(RATES_FILE) if File.exist?(RATES_FILE) && Time.now - File.mtime(RATES_FILE) < RATES_SECONDS
+  end
+
+  def write_rates(rates)
+    FileUtils.mkdir_p(STATE_DIR)
+    temporary = "#{RATES_FILE}.#{Process.pid}"
+    File.write(temporary, JSON.generate(rates))
+    File.rename(temporary, RATES_FILE)
   end
 
   def history
@@ -1679,7 +1734,7 @@ when 'digest'
   puts WorkflowMetrics.digest(options[:out], current, previous, options[:since])
 when 'snapshot'
   wanted = arguments.first or abort 'workflow-metrics: snapshot needs a worktree'
-  topic = WorkflowMetrics.find_topic(WorkflowMetrics.topics, wanted)
+  topic = WorkflowMetrics.topic_at(wanted) || WorkflowMetrics.find_topic(WorkflowMetrics.topics, wanted)
   abort "workflow-metrics: no transcript for #{wanted}" unless topic
   WorkflowMetrics.snapshot([topic.summary])
   puts "#{topic.key} figé dans #{WorkflowMetrics::HISTORY_FILE}"
