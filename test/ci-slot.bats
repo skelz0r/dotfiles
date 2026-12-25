@@ -253,6 +253,47 @@ hold_as() {
   wait_for "$WORK/b.started"
 }
 
+@test "a step stops waiting once the queue it waits in was deleted" {
+  hold a 10
+  wait_for "$WORK/a.started"
+  "$SLOT" run -w 10 -n b -- touch "$WORK/b.started" 2> "$WORK/b.err" &
+  local waiter=$!
+  queued b
+  rm -rf "$CI_SLOT_STATE_DIR"
+  local tries=0
+  while kill -0 "$waiter" 2> /dev/null; do
+    tries=$((tries + 1))
+    [[ "$tries" -lt 100 ]] || { kill -9 "$waiter"; return 1; }
+    sleep 0.1
+  done
+  run wait "$waiter"
+  [ "$status" -eq 1 ]
+  grep -q "stops waiting" "$WORK/b.err"
+  [[ ! -e "$WORK/b.started" ]]
+}
+
+@test "a step blocked on the lock does not hang once the queue was deleted" {
+  mkdir -p "$CI_SLOT_STATE_DIR/lock"
+  sleep 60 &
+  local owner=$!
+  touch "$CI_SLOT_STATE_DIR/lock/owner.$owner"
+  "$SLOT" run -w 1 -n b -- touch "$WORK/b.started" 2> "$WORK/b.err" &
+  local waiter=$! tries=0
+  wait_for "$CI_SLOT_STATE_DIR/queue"
+  rm -rf "$CI_SLOT_STATE_DIR"
+  while kill -0 "$waiter" 2> /dev/null; do
+    tries=$((tries + 1))
+    [[ "$tries" -lt 100 ]] || { kill -9 "$waiter" "$owner"; return 1; }
+    sleep 0.1
+  done
+  kill "$owner"
+  run wait "$waiter"
+  [ "$status" -eq 1 ]
+  grep -q "stops waiting" "$WORK/b.err"
+  [[ ! -e "$WORK/b.started" ]]
+  [[ ! -e "$CI_SLOT_STATE_DIR" ]]
+}
+
 @test "a lock left without its pid by a killed run does not block the next runs" {
   mkdir -p "$CI_SLOT_STATE_DIR/lock"
   finishes_within 10 "$SLOT" run -w 1 -- true

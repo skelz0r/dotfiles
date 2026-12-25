@@ -323,6 +323,11 @@ take_lock() {
       : 2> /dev/null > "$LOCK_DIR/owner.$$" && return 0
       continue
     fi
+    if [[ ! -d "$STATE_DIR" ]]; then
+      [[ "$WAITING_FOR_ROOM" == false ]] || stop_when_queue_is_gone
+      mkdir -p "$STATE_DIR"
+      continue
+    fi
     owner="$(lock_owner)"
     [[ "$owner" != "$$" ]] || return 0
     if [[ -n "$owner" ]]; then
@@ -498,6 +503,7 @@ write_entry() {
 }
 
 TICKET=""
+WAITING_FOR_ROOM=false
 REPORT_DIR=""
 HISTORY_PENDING=false
 HOLDING=false
@@ -869,6 +875,7 @@ drop_report_dir() {
 
 leave() {
   [[ -n "$TICKET" ]] || return 0
+  WAITING_FOR_ROOM=false
   take_lock
   rm -f "$QUEUE_DIR/$TICKET" "$HOLDERS_DIR/$TICKET"
   release_lock
@@ -891,6 +898,13 @@ try_acquire() {
   [[ "$HOLDING" == true ]]
 }
 
+stop_when_queue_is_gone() {
+  [[ ! -d "$QUEUE_DIR" ]] || return 0
+  TICKET=""
+  echo -e "${RED}[ci-slot]${NC} $NAME stops waiting: the queue $QUEUE_DIR was deleted" >&2
+  exit 1
+}
+
 wait_for_room() {
   local started notified_at waited_for_room=false
   started="$(date +%s)"
@@ -899,12 +913,14 @@ wait_for_room() {
   [[ -z "$WAIT_FILE" ]] || echo "$started" > "$WAIT_FILE"
 
   mkdir -p "$HOLDERS_DIR" "$QUEUE_DIR"
+  WAITING_FOR_ROOM=true
   take_lock
   TICKET="$PRIORITY_RANK$(next_ticket_number)"
   write_entry "$QUEUE_DIR/$TICKET"
   release_lock
 
   until try_acquire; do
+    stop_when_queue_is_gone
     waited_for_room=true
     if (($(date +%s) - notified_at >= WAITING_NOTICE_SECONDS)); then
       echo -e "${YELLOW}[ci-slot]${NC} $NAME waits for $WEIGHT of $CAPACITY (in use: $(used_weight), load: $(load_1min)), see ci-slot status" >&2
@@ -914,6 +930,7 @@ wait_for_room() {
     pause_millis "$NEXT_POLL_MILLIS"
     promote_when_aged
   done
+  WAITING_FOR_ROOM=false
 
   [[ -z "$WAIT_FILE" ]] || echo "$started $(date +%s)" > "$WAIT_FILE"
   ACQUIRED_AT="$(date +%s)"
