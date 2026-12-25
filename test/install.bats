@@ -99,6 +99,10 @@ backup_files() {
   assert_missing "$HOME/.claude-superdocu/.claude.json" "$HOME/.claude-superdocu/projects"
 }
 
+@test "Claude keeps its transcripts more than six months" {
+  jq -e '.cleanupPeriodDays > 184' "$REPO_ROOT/claude/managed-settings.json" > /dev/null
+}
+
 @test "install never writes inside the repository" {
   local before
   before="$(cd "$REPO_ROOT" && git status --porcelain)"
