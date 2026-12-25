@@ -4,6 +4,7 @@ set -euo pipefail
 MARKER="<!-- pr-proof -->"
 MAX_TEXT_CHARS=1000
 REPO=""
+FETCHED=""
 EXCLUDES=()
 ATTACHMENTS=()
 BODY_FILE=""
@@ -62,6 +63,18 @@ resolve_repo() {
   [[ -n "$REPO" ]] || REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner)
 }
 
+fetch_scope() {
+  local pr="$1" job jobs=()
+  FETCHED=$(mktemp -d -t pr-proof)
+  trap 'rm -rf "$FETCHED"' EXIT
+  gh pr view "$pr" -R "$REPO" --json number,url,headRefOid,baseRefName,body,commits,files > "$FETCHED/pull.json" & jobs+=($!)
+  gh pr diff "$pr" -R "$REPO" > "$FETCHED/diff" & jobs+=($!)
+  gh repo view "$REPO" --json defaultBranchRef -q .defaultBranchRef.name > "$FETCHED/default" & jobs+=($!)
+  gh pr list -R "$REPO" --state open --limit 200 --json number,headRefOid,headRefName \
+    -q '.[] | "\(.number) \(.headRefOid) \(.headRefName)"' > "$FETCHED/open" & jobs+=($!)
+  for job in "${jobs[@]}"; do wait "$job" || die "GitHub did not answer for pull request #$pr"; done
+}
+
 is_excluded() {
   local path="$1" extra
   grep -qE -- "$GENERATED" <<<"$path" && return 0
@@ -72,28 +85,36 @@ is_excluded() {
 }
 
 stacked_on() {
-  local pr="$1" json="$2" base default commits others
+  local pr="$1" json="$2" base default commits parent
   base=$(jq -r .baseRefName <<<"$json")
-  default=$(gh repo view "$REPO" --json defaultBranchRef -q .defaultBranchRef.name)
+  default=$(< "$FETCHED/default")
   if [[ "$base" != "$default" ]]; then
-    echo "on $base $(gh pr list -R "$REPO" --head "$base" --json number -q '.[0] | if . then "(#\(.number))" else "" end')"
+    parent=$(BASE="$base" awk '$3 "" == ENVIRON["BASE"] "" { print $1; exit }' "$FETCHED/open")
+    if [[ -z "$parent" ]] && (($(wc -l < "$FETCHED/open") >= 200)); then
+      parent=$(gh pr list -R "$REPO" --head "$base" --json number -q '.[0].number // ""') || die "GitHub did not say which pull request $base belongs to"
+    fi
+    echo "on $base ${parent:+(#$parent)}"
     return
   fi
   commits=$(jq -r '.commits[].oid' <<<"$json")
-  others=$(gh pr list -R "$REPO" --state open --limit 200 --json number,headRefOid -q '.[] | "\(.number) \(.headRefOid)"')
-  while read -r number oid; do
+  while read -r number oid _; do
     [[ -n "$number" && "$number" != "$pr" ]] || continue
     grep -qx -- "$oid" <<<"$commits" && { echo "carries the commits of #$number"; return; }
-  done <<<"$others"
+  done < "$FETCHED/open"
   grep -oiE 'stacked on #[0-9]+' <<<"$(jq -r .body <<<"$json")" | head -1 || true
 }
 
 ci_lines() {
-  local sha="$1"
-  gh api "repos/$REPO/commits/$sha/status" \
-    -q ".statuses[] | select(.context != \"Agentic review\") | \"\(.context): \(.state) \(if .target_url == \"\" or .target_url == null then \"https://github.com/$REPO/commit/$sha\" else .target_url end)\""
+  local sha="$1" checks failed=0
+  checks=$(mktemp -t pr-proof)
   gh api "repos/$REPO/commits/$sha/check-runs" --paginate \
-    -q '.check_runs[] | select(.conclusion != "skipped" and .conclusion != "neutral") | "\(.name): \(.conclusion // .status) \(.html_url)"'
+    -q '.check_runs[] | select(.conclusion != "skipped" and .conclusion != "neutral") | "\(.name): \(.conclusion // .status) \(.html_url)"' > "$checks" &
+  gh api "repos/$REPO/commits/$sha/status" \
+    -q ".statuses[] | select(.context != \"Agentic review\") | \"\(.context): \(.state) \(if .target_url == \"\" or .target_url == null then \"https://github.com/$REPO/commit/$sha\" else .target_url end)\"" || failed=1
+  wait $! || failed=1
+  cat "$checks"
+  rm -f "$checks"
+  return "$failed"
 }
 
 print_list() {
@@ -106,7 +127,8 @@ scope() {
   local pr="$1" json sha files hand_lines=0 hand_files=0 skipped=0 skipped_lines=0
   local interaction=() render=() e2e=() tests=() stacked
   resolve_repo
-  json=$(gh pr view "$pr" -R "$REPO" --json number,url,headRefOid,baseRefName,body,commits,files)
+  fetch_scope "$pr"
+  json=$(< "$FETCHED/pull.json")
   sha=$(jq -r .headRefOid <<<"$json")
   files=$(jq -r '.files[] | "\(.additions)\t\(.changeType)\t\(.path)"' <<<"$json")
 
@@ -128,9 +150,9 @@ scope() {
   local interactive_views=()
   while read -r file; do
     [[ -n "$file" ]] && interactive_views+=("$file")
-  done < <(gh pr diff "$pr" -R "$REPO" | RENDER="$RENDER" INTERACTION="$INTERACTION_LINE" awk '
+  done < <(RENDER="$RENDER" INTERACTION="$INTERACTION_LINE" awk '
     /^\+\+\+ b\// { file = substr($0, 7); next }
-    /^\+/ && file ~ ENVIRON["RENDER"] && $0 ~ ENVIRON["INTERACTION"] && !seen[file]++ { print file }')
+    /^\+/ && file ~ ENVIRON["RENDER"] && $0 ~ ENVIRON["INTERACTION"] && !seen[file]++ { print file }' "$FETCHED/diff")
   stacked=$(stacked_on "$pr" "$json")
 
   echo "${BLUE}PR #$pr${RESET} head [${sha:0:9}](https://github.com/$REPO/commit/$sha)"
@@ -165,8 +187,12 @@ scope() {
     echo "${GREEN}Review guide: not required${RESET}"
   fi
   echo
+  gh pr view "$pr" -R "$REPO" --json headRefOid -q .headRefOid > "$FETCHED/head" &
+  local head_check=$!
   echo "CI at ${sha:0:9}:"
   ci_lines "$sha" | sed 's/^/  /'
+  wait "$head_check" || die "GitHub did not confirm the head of pull request #$pr: run scope again"
+  [[ "$(< "$FETCHED/head")" == "$sha" ]] || die "the head moved while scope read it: run scope again"
   echo "Tests added or modified:"
   if (( ${#tests[@]} > 0 )); then
     local test
@@ -187,7 +213,7 @@ ARTEFACT_LINE='^(Fails without the fix|Measured|Ran|Watch at deploy):'
 MEDIA_URL='https://github\.com/user-attachments/[^ )"]+'
 
 check_body() {
-  local sha="$1" pr="$2" first length description duplicated red
+  local sha="$1" description="$2" first length duplicated checks red
   first=$(grep -m1 -v '^[[:space:]]*$' < <(grep -vF -- "$MARKER" "$BODY_FILE") || true)
   if [[ "$first" =~ /commit/([0-9a-f]{40}) && "${BASH_REMATCH[1]}" != "$sha" ]]; then
     die "head moved from ${BASH_REMATCH[1]:0:9} to ${sha:0:9} while the proof was produced: rerun scope, then capture again every journey or screen whose code changed (git range-diff); do not just paste the new SHA"
@@ -200,34 +226,36 @@ check_body() {
   ! grep -qE '^Tests:' "$BODY_FILE" \
     || die "no 'Tests:' line: the diff lists them; write 'Fails without the fix: <file>' once checked, else nothing"
   if grep -qE '^CI[ :]' "$BODY_FILE"; then
-    red=$(ci_lines "$sha" | grep -vE ': success ' || true)
+    checks=$(ci_lines "$sha") || die "GitHub did not list the checks of ${sha:0:9}: run publish again"
+    red=$(grep -vE ': success ' <<<"$checks" || true)
     [[ -n "$red" ]] || die "every check is green and GitHub shows it: drop the CI line"
   fi
   (( ${#ATTACHMENTS[@]} > 0 )) || grep -qE -- "$MEDIA_URL" "$BODY_FILE" || grep -qE -- "$ARTEFACT_LINE" "$BODY_FILE" \
     || die "no artefact (media, 'Fails without the fix:', 'Measured:', 'Ran:', 'Watch at deploy:'): post no proof comment"
-  description=$(gh pr view "$pr" -R "$REPO" --json body -q .body)
   duplicated=$(grep -oE -- "$MEDIA_URL" "$BODY_FILE" | sort -u | while read -r url; do grep -qF -- "$url" <<<"$description" && echo "$url"; done || true)
   [[ -z "$duplicated" ]] || die "media already in the PR description, link to it instead: $duplicated"
 }
 
 previous_proof_ids() {
   local pr="$1" login
-  login=$(gh api user -q .login)
+  login=$(gh api user --cache 1h -q .login)
   gh api "repos/$REPO/issues/$pr/comments" --paginate \
     -q ".[] | select(.user.login == \"$login\") | select((.body | contains(\"$MARKER\")) or (.body | startswith(\"Proof at \"))) | .id"
 }
 
 publish() {
-  local pr="$1" sha body previous file
+  local pr="$1" pull sha state description body previous file
   [[ -n "$BODY_FILE" && -f "$BODY_FILE" ]] || die "--body-file required"
   local explicit_repo="$REPO"
   resolve_repo
-  read -r sha state < <(gh pr view "$pr" -R "$REPO" --json headRefOid,state -q '"\(.headRefOid) \(.state)"')
+  pull=$(gh pr view "$pr" -R "$REPO" --json headRefOid,state,body)
+  read -r sha state < <(jq -r '"\(.headRefOid) \(.state)"' <<<"$pull")
   [[ "$state" == "OPEN" ]] || die "pull request #$pr is $state: no proof to publish"
   if [[ -z "$explicit_repo" ]] && git rev-parse --git-dir > /dev/null 2>&1 && [[ "$(git rev-parse HEAD)" != "$sha" ]]; then
     echo "${YELLOW}local HEAD differs from the pushed head ${sha:0:9}: the proof is about the pushed one${RESET}" >&2
   fi
-  check_body "$sha" "$pr"
+  description=$(jq -r .body <<<"$pull")
+  check_body "$sha" "$description"
   for file in "${ATTACHMENTS[@]+"${ATTACHMENTS[@]}"}"; do
     [[ "$file" == /* && -f "$file" ]] || die "attachment must be an existing absolute path: $file"
   done
