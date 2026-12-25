@@ -51,9 +51,10 @@ format_tokens() {
 CCUSAGE_CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/claude-statusline"
 CCUSAGE_CACHE_FILE="$CCUSAGE_CACHE_DIR/ccusage-today.json"
 CCUSAGE_LOCK_DIR="$CCUSAGE_CACHE_DIR/ccusage.lock"
+CCUSAGE_CACHE_MINUTES=10
 
 ccusage_cache_fresh() {
-  [[ -n "$(find "$CCUSAGE_CACHE_FILE" -mmin -1 2>/dev/null)" ]]
+  [[ -n "$(find "$CCUSAGE_CACHE_FILE" -mmin "-$CCUSAGE_CACHE_MINUTES" 2>/dev/null)" ]]
 }
 
 ccusage_release_orphan_lock() {
