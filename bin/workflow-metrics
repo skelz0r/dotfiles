@@ -34,7 +34,7 @@ module WorkflowMetrics
   RATES_FILE = File.join(STATE_DIR, 'rates.json')
   RATES_SECONDS = 86_400
   REJECTION_SECONDS = 90 * 86_400
-  CACHE_VERSION = 6
+  CACHE_VERSION = 7
 
   SKILL_STEPS = {
     'ui-variants' => 'design', 'decision-mockups' => 'design', 'grilling' => 'design',
@@ -51,7 +51,7 @@ module WorkflowMetrics
   ].freeze
   VERIFY_SKILL = /\Averify-|\Averify\z/
   STEP_ORDER = %w[setup design implementation push codex-review pr-proof rebase].freeze
-  TIME_CATEGORIES = %w[model tool ci codex sleep agent human background].freeze
+  TIME_CATEGORIES = %w[model tool ci codex sleep agent human limit background].freeze
 
   CI_COMMAND = %r{ci-slot run|local-ci|bin/qa\b|dotfiles-test|\brspec\b|\bbats\b|xcodebuild|gh pr checks|gh run watch|
                   npm (?:run )?test|playwright test|rails test|bin/rails test}x
@@ -62,6 +62,9 @@ module WorkflowMetrics
   DIRECT_PUSH = /#{COMMAND_START}git push\b[^\n;&|]*[\s:](?:master|main)(?=\s|\z|[;&|])/
   NAVETTE_POST = /#{COMMAND_START}navette post\b/
   NAVETTE_ASK = /#{COMMAND_START}navette ask\b/
+  LIMIT_MESSAGE = /\AYou've hit your .*limit/
+  LIMIT_REACHED = /\AUsage limit reached/
+  LIMIT_RESET = /\AUsage limit reset/
   WAITING = /--status[ =]["']?waiting/
   PR_LINK = %r{/pull/\d+|["']pr\||--link\s+["']?\$\{?PR}
   LAUNCH = /dclaude\s+--brief-file/
@@ -215,14 +218,21 @@ module WorkflowMetrics
 
           events << classify_tool(block).merge('kind' => 'tool', 'id' => block['id'], 't' => t)
         end
+        events << { 'kind' => 'limit', 't' => t } if limit_message?(entry)
         events << { 'kind' => 'end_turn', 't' => t } if entry.dig('message', 'stop_reason') == 'end_turn'
       when 'user'
         user_events(entry, t, events)
       when 'system'
         events << { 'kind' => 'compact', 't' => t } if entry['subtype'] == 'compact_boundary'
+        events << { 'kind' => 'limit', 't' => t } if entry['content'].to_s.match?(LIMIT_REACHED)
+        events << { 'kind' => 'limit_end', 't' => t } if entry['content'].to_s.match?(LIMIT_RESET)
       end
     end
     events
+  end
+
+  def limit_message?(entry)
+    entry['error'] == 'rate_limit' && message_text(entry.dig('message', 'content')).match?(LIMIT_MESSAGE)
   end
 
   def user_events(entry, t, events)
@@ -553,7 +563,9 @@ module WorkflowMetrics
       pending = {}
       background = []
       idle = false
+      limited = false
       timeline.each_cons(2) do |event, following|
+        limited = event['kind'] == 'limit' || (limited && !%w[limit_end tool human].include?(event['kind']))
         case event['kind']
         when 'tool'
           pending[event['id']] = event['cat']
@@ -570,7 +582,7 @@ module WorkflowMetrics
         delta = following['t'] - event['t']
         next unless delta.positive?
 
-        category = interval_category(pending, idle, event, following, background)
+        category = limited ? 'limit' : interval_category(pending, idle, event, following, background)
         step = steps[phase_at(event['t'])]
         step['wall'] += delta
         step[category] += delta
@@ -894,7 +906,7 @@ module WorkflowMetrics
   end
 
   def active(step)
-    step['wall'] - step['human']
+    step['wall'] - step['human'] - step['limit'].to_f
   end
 
   def total_cost(summary)
@@ -913,9 +925,9 @@ module WorkflowMetrics
     lines << "#{summary['key']} : #{reason[summary['end_reason']]}"
     lines << "fenêtre #{duration(summary['window'])}, active #{duration(summary['steps'].values.sum { |step| active(step) })}, " \
              "#{money(total_cost(summary))} (équivalent API)"
-    rows = [%w[étape mur actif modèle outil ci codex sleep agent fond humain $ advisor sous-agents]]
+    rows = [%w[étape mur actif modèle outil ci codex sleep agent fond humain limite $ advisor sous-agents]]
     summary['steps'].each do |name, step|
-      rows << [name, duration(step['wall']), duration(active(step)), *%w[model tool ci codex sleep agent background human].map { |c| duration(step[c]) },
+      rows << [name, duration(step['wall']), duration(active(step)), *%w[model tool ci codex sleep agent background human limit].map { |c| duration(step[c]) },
                money(step['cost']), money(step['advisor_cost']), money(step['subagent_cost'])]
     end
     lines.concat(table(rows))
@@ -952,14 +964,14 @@ module WorkflowMetrics
              '(équivalent API)']
     names = done.flat_map { |summary| summary['steps'].keys }.uniq.sort_by { |name| [STEP_ORDER.index(name) || STEP_ORDER.size, name] }
     grand = totals.sum
-    rows = [%w[étape sujets actif-p50 actif-p90 modèle outil ci codex sleep agent fond $-p50 part-$]]
+    rows = [%w[étape sujets actif-p50 actif-p90 modèle outil ci codex sleep agent fond limite $-p50 part-$]]
     names.each do |name|
       present = done.filter_map { |summary| summary['steps'][name] }
-      time = TIME_CATEGORIES.to_h { |category| [category, present.sum { |step| step[category] }] }
+      time = TIME_CATEGORIES.to_h { |category| [category, present.sum { |step| step[category].to_f }] }
       busy = BUSY.sum { |category| time[category] }
       shares = BUSY.map { |category| busy.positive? ? "#{(time[category] * 100 / busy).round}%" : '-' }
       rows << [name, present.size, duration(percentile(present.map { |step| active(step) }, 0.5)),
-               duration(percentile(present.map { |step| active(step) }, 0.9)), *shares,
+               duration(percentile(present.map { |step| active(step) }, 0.9)), *shares, duration(time['limit']),
                money(percentile(present.map { |step| step['cost'] }, 0.5)),
                grand.positive? ? "#{(present.sum { |step| step['cost'] } * 100 / grand).round}%" : '-']
     end
@@ -1252,6 +1264,7 @@ module WorkflowMetrics
         'cost_p50_before' => before.size >= MIN_TOPICS ? percentile(before.map { |step| step['cost'] }, 0.5) : nil,
         'cost_share' => share(steps.sum { |step| step['cost'] }, grand),
         'errors_per_topic' => steps.sum { |step| step['errors'].to_i }.to_f / steps.size,
+        'limit' => steps.sum { |step| step['limit'].to_f },
         'time' => time
       }
     end
@@ -1283,13 +1296,14 @@ module WorkflowMetrics
   def topics_csv(topics)
     names = main_steps(topics)
     header = %w[started_at project name end_reason window_s active_s cost_usd compactions questions review_rounds codex_runs] +
-             names.flat_map { |name| ["#{name}_active_s", "#{name}_cost_usd"] }
+             names.flat_map { |name| ["#{name}_active_s", "#{name}_cost_usd"] } + %w[limit_s]
     rows = topics.sort_by { |summary| -summary['started_at'].to_f }.map do |summary|
       [Time.at(summary['started_at'].to_f).iso8601, summary['project'], summary['name'], summary['end_reason'],
        summary['window'].round, summary['steps'].values.sum { |step| busy(step) }.round, total_cost(summary).round(2),
        summary['compactions'], summary['questions_before_ready'], summary.dig('iterations', 'rounds'),
        codex_runs_before_ready(summary)] +
-        names.flat_map { |name| summary['steps'][name] ? [busy(summary['steps'][name]).round, summary['steps'][name]['cost'].round(2)] : ['', ''] }
+        names.flat_map { |name| summary['steps'][name] ? [busy(summary['steps'][name]).round, summary['steps'][name]['cost'].round(2)] : ['', ''] } +
+        [summary['steps'].values.sum { |step| step['limit'].to_f }.round]
     end
     ([header] + rows).map { |row| row.map { |cell| cell.to_s.include?(',') ? "\"#{cell}\"" : cell }.join(',') }.join("\n") + "\n"
   end
@@ -1326,11 +1340,11 @@ module WorkflowMetrics
              else
                "<ul class=\"findings\">#{found.map { |item| "<li><code>#{html(item['key'])}</code> #{html(item['title'])} <strong>#{item['minutes']} min, #{money(item['usd'])}</strong> <span class=\"muted\">(#{item['topics']} sujets ; ex. #{html(item['examples'].map(&:first).first(3).join(', '))})</span></li>" }.join}</ul>"
              end
-    parts << '<h2>Par étape</h2><table><tr><th>Étape</th><th>Sujets</th><th>Actif p50</th><th>Actif p90</th><th>$ p50</th><th>Part du $</th><th>Erreurs/sujet</th><th>Répartition du temps actif</th></tr>'
+    parts << '<h2>Par étape</h2><table><tr><th>Étape</th><th>Sujets</th><th>Actif p50</th><th>Actif p90</th><th>$ p50</th><th>Part du $</th><th>Erreurs/sujet</th><th>Limite (total)</th><th>Répartition du temps actif</th></tr>'
     digest_steps_rows(topics, previous).each do |row|
       parts << "<tr><td>#{html(row['step'])}</td><td>#{row['topics']}</td><td>#{delta_cell(row['active_p50'], row['active_p50_before'], method(:duration))}</td>" \
                "<td>#{html(duration(row['active_p90']))}</td><td>#{delta_cell(row['cost_p50'], row['cost_p50_before'], method(:money))}</td>" \
-               "<td>#{percent(row['cost_share'])}</td><td>#{row['errors_per_topic'].round(1)}</td><td>#{time_bar(row['time'])}</td></tr>"
+               "<td>#{percent(row['cost_share'])}</td><td>#{row['errors_per_topic'].round(1)}</td><td>#{html(duration(row['limit']))}</td><td>#{time_bar(row['time'])}</td></tr>"
     end
     parts << '</table><p class="legend">' + BUSY.map { |category| "<span class=\"seg #{category}\"></span>#{category}" }.join(' ') + '</p>'
     parts << '<h2>Par semaine</h2><table><tr><th>Semaine</th><th>Sujets</th><th>Actif p50</th><th>$ p50</th>' +
@@ -1592,7 +1606,8 @@ USAGE = <<~TEXT
   Commands:
     show TOPIC              One topic (worktree name, path or navette key):
                             time per step split into model, tools, CI, Codex,
-                            sleeps, sub-agents and human wait, then cost
+                            sleeps, sub-agents, human wait and usage limit
+                            pauses (left out of active time), then cost
     list                    One line per topic
     steps                   Median and p90 per step over the topics that
                             reached "waiting"

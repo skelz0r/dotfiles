@@ -3,7 +3,7 @@
 # workflow-metrics corrections, the precheck of the correction-watch ags
 # job, on hand-written transcripts: which messages count as corrections,
 # how they are grouped, when the job runs, and that no message reaches
-# its output.
+# its output. Then usage limit pauses, once counted as model time.
 #
 
 bats_require_minimum_version 1.5.0
@@ -213,4 +213,47 @@ frozen() {
   assert_equal "$(frozen)" "$from_all"
   assert_equal "$(jq -r .name <<< "$from_all")" topic
   assert_equal "$(find "$WORKFLOW_METRICS_STATE_DIR/cache/claude" -type f | wc -l | tr -d ' ')" 3
+}
+
+at() {
+  printf '2026-12-23T%s.000Z' "$1"
+}
+
+topic_transcript() {
+  mkdir -p "$WORKFLOW_METRICS_CLAUDE_DIR/-work-app-worktrees-topic"
+  TRANSCRIPT="$WORKFLOW_METRICS_CLAUDE_DIR/-work-app-worktrees-topic/s1.jsonl"
+  topic_line "$(at 10:00:00)" '"type":"user","origin":{"kind":"human"},"message":{"role":"user","content":"Go"}'
+}
+
+topic_line() {
+  printf '{"timestamp":"%s","cwd":"/work/app/worktrees/topic",%s}\n' "$1" "$2" >> "$TRANSCRIPT"
+}
+
+topic_tool() {
+  topic_line "$(at "$1")" "\"type\":\"assistant\",\"message\":{\"id\":\"$2\",\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"$3\",\"name\":\"$4\",\"input\":$5}]}"
+}
+
+topic_result() {
+  topic_line "$(at "$1")" "\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"$2\",\"content\":\"ok\"}]}"
+}
+
+hand_over() {
+  topic_tool "$1" m9 t9 Bash '{"command":"navette post --key k --status waiting --link https://github.com/a/b/pull/1"}'
+  topic_result "$1" t9
+}
+
+step_seconds() {
+  "$REPO_ROOT/bin/workflow-metrics" show topic --json | jq -r --arg step "$1" --arg field "$2" '.steps[$step][$field] // 0 | round'
+}
+
+@test "the wait between the usage limit and its reset is a limit pause, not model time" {
+  topic_transcript
+  topic_line "$(at 10:05:00)" '"type":"assistant","error":"rate_limit","message":{"id":"m1","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"You'"'"'ve hit your 5-hour limit · resets 11am"}]}'
+  topic_line "$(at 10:05:00)" '"type":"system","subtype":"informational","content":"Usage limit reached · set to continue automatically at 11am"'
+  topic_line "$(at 11:05:00)" '"type":"system","subtype":"informational","content":"Usage limit reset · Continuing automatically"'
+  hand_over 11:06:00
+  [ "$(step_seconds implementation limit)" -eq 3600 ]
+  [ "$(step_seconds implementation model)" -eq 360 ]
+  run "$REPO_ROOT/bin/workflow-metrics" show topic
+  [[ "$output" == *"active 6m"* ]]
 }
