@@ -34,7 +34,7 @@ module WorkflowMetrics
   RATES_FILE = File.join(STATE_DIR, 'rates.json')
   RATES_SECONDS = 86_400
   REJECTION_SECONDS = 90 * 86_400
-  CACHE_VERSION = 7
+  CACHE_VERSION = 8
 
   SKILL_STEPS = {
     'ui-variants' => 'design', 'decision-mockups' => 'design', 'grilling' => 'design',
@@ -62,6 +62,11 @@ module WorkflowMetrics
   DIRECT_PUSH = /#{COMMAND_START}git push\b[^\n;&|]*[\s:](?:master|main)(?=\s|\z|[;&|])/
   NAVETTE_POST = /#{COMMAND_START}navette post\b/
   NAVETTE_ASK = /#{COMMAND_START}navette ask\b/
+  REVIEW_CALL = /codex-review\.sh|codex exec|agentic-review["']?\s+[a-z]/
+  RUNNER = '(?:(?:bash|nohup|time|timeout\s+\S+)\s+)*'
+  REVIEW_RUN = /#{COMMAND_START}#{RUNNER}(?:\S*codex-review\.sh\b|codex exec\b|\S*agentic-review["']?\s+(?:start|finding|risk|runs)\b)/
+  REVIEW_PUBLISH = /#{COMMAND_START}#{RUNNER}\S*agentic-review["']?\s+publish\b(?![^\n;&|]*--dry-run)/
+  PROOF_RECORD = /#{COMMAND_START}navette proof\b/
   LIMIT_MESSAGE = /\AYou've hit your .*limit/
   LIMIT_REACHED = /\AUsage limit reached/
   LIMIT_RESET = /\AUsage limit reset/
@@ -155,6 +160,8 @@ module WorkflowMetrics
       info['cat'] = 'tool'
     end
     info['marker'] = command_marker(command)
+    info['review'] = review_role(command)
+    info['proof'] = true if command.match?(PROOF_RECORD)
     launch = command.match?(LAUNCH) && LAUNCHED_NAME.map { |pattern| command[pattern, 1] }.compact.first
     info['launch'] = launch if launch
     info.compact
@@ -166,6 +173,13 @@ module WorkflowMetrics
     return 'sleep' if command.match?(SLEEP_COMMAND)
 
     'tool'
+  end
+
+  def review_role(command)
+    return 'publish' if command.match?(REVIEW_PUBLISH)
+    return 'run' if command.match?(REVIEW_RUN)
+
+    'call' if command.match?(REVIEW_CALL)
   end
 
   def command_marker(command)
@@ -216,12 +230,15 @@ module WorkflowMetrics
         Array(entry.dig('message', 'content')).each do |block|
           next unless block['type'] == 'tool_use'
 
-          events << classify_tool(block).merge('kind' => 'tool', 'id' => block['id'], 't' => t)
+          events << classify_tool(block).merge('kind' => 'tool', 'id' => block['id'], 'message' => entry.dig('message', 'id'), 't' => t)
         end
         events << { 'kind' => 'limit', 't' => t } if limit_message?(entry)
         events << { 'kind' => 'end_turn', 't' => t } if entry.dig('message', 'stop_reason') == 'end_turn'
       when 'user'
         user_events(entry, t, events)
+      when 'attachment'
+        task = notified_task(entry.dig('attachment', 'prompt'))
+        events << { 'kind' => 'task_end', 'id' => task, 't' => t } if task
       when 'system'
         events << { 'kind' => 'compact', 't' => t } if entry['subtype'] == 'compact_boundary'
         events << { 'kind' => 'limit', 't' => t } if entry['content'].to_s.match?(LIMIT_REACHED)
@@ -229,6 +246,10 @@ module WorkflowMetrics
       end
     end
     events
+  end
+
+  def notified_task(content)
+    message_text(content)[%r{<task-notification>.*?<tool-use-id>([^<]+)</tool-use-id>}m, 1]
   end
 
   def limit_message?(entry)
@@ -246,7 +267,7 @@ module WorkflowMetrics
 
     origin = entry.dig('origin', 'kind')
     if origin == 'task-notification'
-      events << { 'kind' => 'notify', 't' => t }
+      events << { 'kind' => 'notify', 'id' => notified_task(content), 't' => t }.compact
     elsif origin == 'human' || content.is_a?(String)
       events << { 'kind' => 'human', 'via' => human_origin(entry), 't' => t }
     end
@@ -477,14 +498,63 @@ module WorkflowMetrics
     end
 
     def phase_index
-      @phase_index ||= begin
+      @phase_index ||= timeline.zip(event_phases).map { |event, phase| [event['t'], phase] }
+    end
+
+    def event_phases
+      @event_phases ||= begin
         phase = 'implementation'
-        timeline.map do |event|
-          phase = next_phase(phase, event) if event['kind'] == 'tool'
-          phase = 'implementation' if event['kind'] == 'human' && phase == 'design'
-          [event['t'], phase]
+        reviewing = false
+        calls = {}
+        running = Set.new
+        review_end = nil
+        phases = []
+        timeline.each_with_index do |event, index|
+          case event['kind']
+          when 'human'
+            phase = 'implementation' if phase == 'design'
+          when 'result'
+            role = calls.delete(event['id'])
+            review_end = index if role
+            if role == 'publish'
+              reviewing = false
+              running.clear
+            end
+          when 'notify', 'task_end'
+            review_end = index if running.delete?(event['id'])
+          when 'tool'
+            if both_loaded?(event)
+              phase = 'pr-proof'
+              reviewing = true
+              review_end = index
+            else
+              following = next_phase(phase, event)
+              proving = event['proof'] || (event['skill'] && following == 'pr-proof')
+              running.clear if event['proof']
+              if reviewing && proving && running.empty?
+                (review_end...index).each { |position| phases[position] = 'pr-proof' }
+              end
+              reviewing = false if proving || following != phase
+              phase = following
+            end
+            running << event['id'] if event['bg'] == 'codex' && event['review'] == 'run'
+            if event['review']
+              calls[event['id']] = event['review']
+              reviewing = true if phase == 'pr-proof' && event['review'] == 'run'
+              review_end = index
+            end
+          end
+          phases << (reviewing || calls.any? || running.any? ? 'codex-review' : phase)
         end
+        phases
       end
+    end
+
+    def both_loaded?(event)
+      return false unless event['message'] && %w[codex-review pr-proof].include?(event['skill'])
+
+      @skills_by_message ||= timeline.select { |item| item['skill'] }.group_by { |item| item['message'] }
+      (%w[codex-review pr-proof] - @skills_by_message[event['message']].map { |item| item['skill'] }).empty?
     end
 
     def next_phase(phase, event)
@@ -511,17 +581,8 @@ module WorkflowMetrics
     end
 
     def tool_phases
-      @tool_phases ||= begin
-        phases = {}
-        phase = 'implementation'
-        timeline.each do |event|
-          phase = 'implementation' if event['kind'] == 'human' && phase == 'design'
-          next unless event['kind'] == 'tool'
-
-          phase = next_phase(phase, event)
-          phases[event['id']] = ended_at && event['t'] > ended_at ? 'iterations' : phase
-        end
-        phases
+      @tool_phases ||= timeline.zip(event_phases).select { |event, _phase| event['kind'] == 'tool' }.to_h do |event, phase|
+        [event['id'], ended_at && event['t'] > ended_at ? 'iterations' : phase]
       end
     end
 
@@ -561,7 +622,7 @@ module WorkflowMetrics
 
     def attribute_time(steps)
       pending = {}
-      background = []
+      background = {}
       idle = false
       limited = false
       timeline.each_cons(2) do |event, following|
@@ -569,7 +630,7 @@ module WorkflowMetrics
         case event['kind']
         when 'tool'
           pending[event['id']] = event['cat']
-          background << event['bg'] if event['bg']
+          background[event['id']] = event['bg'] if event['bg']
         when 'result'
           pending.delete(event['id'])
           steps[phase_at(event['t'])]['errors'] += 1 if event['error']
@@ -577,7 +638,8 @@ module WorkflowMetrics
         when 'human' then idle = false
         when 'notify'
           idle = false
-          background.shift
+          background.delete(event['id'])
+        when 'task_end' then background.delete(event['id'])
         end
         delta = following['t'] - event['t']
         next unless delta.positive?
@@ -595,7 +657,7 @@ module WorkflowMetrics
       return 'model' unless idle
       return 'human' unless following['kind'] == 'notify'
 
-      %w[codex ci agent].find { |category| background.include?(category) } || 'background'
+      %w[codex ci agent].find { |category| background.value?(category) } || 'background'
     end
 
     def attribute_cost(steps)

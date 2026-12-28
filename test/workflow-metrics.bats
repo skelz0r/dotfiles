@@ -3,7 +3,8 @@
 # workflow-metrics corrections, the precheck of the correction-watch ags
 # job, on hand-written transcripts: which messages count as corrections,
 # how they are grouped, when the job runs, and that no message reaches
-# its output. Then usage limit pauses, once counted as model time.
+# its output. Then the two measures that once blamed pr-proof for a slower
+# week: the step a Codex review counts for, and usage limit pauses.
 #
 
 bats_require_minimum_version 1.5.0
@@ -237,6 +238,20 @@ topic_result() {
   topic_line "$(at "$1")" "\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"$2\",\"content\":\"ok\"}]}"
 }
 
+both_skills_in_one_message() {
+  topic_tool 10:01:00 m1 t1 Skill '{"skill":"codex-review"}'
+  topic_tool 10:01:00 m1 t2 Skill '{"skill":"pr-proof"}'
+  topic_result 10:01:00 t1
+  topic_result 10:01:00 t2
+}
+
+codex_run_then_publish() {
+  topic_tool 10:02:00 m2 t3 Bash '{"command":"~/.claude/skills/codex-review/scripts/codex-review.sh prompt.md"}'
+  topic_result 10:12:00 t3
+  topic_tool 10:13:00 m3 t4 Bash '{"command":"~/.claude/skills/codex-review/scripts/agentic-review publish"}'
+  topic_result 10:14:00 t4
+}
+
 hand_over() {
   topic_tool "$1" m9 t9 Bash '{"command":"navette post --key k --status waiting --link https://github.com/a/b/pull/1"}'
   topic_result "$1" t9
@@ -244,6 +259,16 @@ hand_over() {
 
 step_seconds() {
   "$REPO_ROOT/bin/workflow-metrics" show topic --json | jq -r --arg step "$1" --arg field "$2" '.steps[$step][$field] // 0 | round'
+}
+
+@test "the Codex review counts for codex-review when both skills load in one message, and pr-proof starts once it is published" {
+  topic_transcript
+  both_skills_in_one_message
+  codex_run_then_publish
+  hand_over 10:20:00
+  [ "$(step_seconds codex-review wall)" -eq 780 ]
+  [ "$(step_seconds codex-review codex)" -eq 600 ]
+  [ "$(step_seconds pr-proof wall)" -eq 360 ]
 }
 
 @test "the wait between the usage limit and its reset is a limit pause, not model time" {

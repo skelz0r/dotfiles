@@ -72,7 +72,8 @@ git hooks, herdr-dispatch queue, answers and VERSION bump,
 fanout-gate admission and release of fan-out sessions, new tabs and Claude accounts,
 the account dclaude picks for a folder,
 cve-watch outbound requests, memory and version commands, meeting-watch renames and
-what it lists, the corrections workflow-metrics hands to correction-watch, rubocop-ratchet quotas,
+what it lists, the corrections workflow-metrics hands to correction-watch, the step it
+counts a Codex review for and its usage limit pauses, rubocop-ratchet quotas,
 the opt-in of the global RuboCop cops, the keychain entry, throttle
 and token handling of ai-usage, dotfiles-test's selection of
 the tests of a diff);
