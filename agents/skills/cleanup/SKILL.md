@@ -164,9 +164,10 @@ PR's media and of the tab.
    KEY="worktree:$(basename "$PRIMARY_ROOT"):$(basename <worktree path>)"
    navette post --key "$KEY" --template wrap_up --fields - \
      [--description "<one line no field holds>"] \
-     --link "pr|PR #<n>|<PR url>" --status <done|unread> <<'JSON'
+     --link "pr|PR #<n>|<PR url>" --status <done|unread|waiting> <<'JSON'
    {"outcome": "<outcome>", "cleaned": ["<what was removed>", "…"],
-    "remaining": [{"key": "<stable slug>", "text": "<follow-up not done>"}]}
+    "remaining": [{"key": "<stable slug>", "text": "<follow-up not done>",
+                  "url": "<its issue, when put off>"}]}
    JSON
    ```
 
@@ -176,7 +177,13 @@ PR's media and of the tab.
    `closed` for a PR closed unmerged, `abandoned` for a plan abandoned, `duplicate` for a topic
    done meanwhile elsewhere. `cleaned` has one entry per thing
    removed (worktree, branche, bases, médias). `remaining` lists the follow-ups not done, `[]`
-   when all is done.
+   when all is done. A point the user must do themselves keeps the item
+   `--status waiting`; a point put off carries the link of its issue or
+   ticket in `url`; a remark with nothing to do goes in the
+   description. Nothing follows an open point once its item is
+   archived: 77 of the 94 left that way from 25 to 28 December 2026 had
+   no link (navette#552),
+   and `navette post` warns on one (`remaining_untracked`).
 
    Every worktree ends on this `wrap_up`, with or without a pull
    request: without one, link the commits or the deliverable instead
@@ -189,6 +196,9 @@ PR's media and of the tab.
    template, which `navette show <item id>` lists under « Après le
    merge »: the `wrap_up` closes them whatever their state, so 36 of
    56 vanished still open on 27 items (SKE-335, SUP-104, DIN-198).
+   The conditions of `pr` nobody lifted and the open `findings` of an
+   `audit` close the same way: settle them too, each list under its own
+   template, with another key in `remaining` when two lists share one.
    Only on an item still on `pr` with such points open: do each one
    you can now, then repost the list once with `--template pr
    --fields -`, with `--status done` on an archived item (without it
@@ -214,7 +224,12 @@ PR's media and of the tab.
    `--type <kind of the work> --title "<PR title>"`, the kind of the
    work, never `cleanup`.
 
-   The status says whether the user has already seen the work:
+   The status says whether the user has something left to do, then
+   whether they have already seen the work:
+   - `waiting` when an open `remaining` point is theirs to do (a
+     `sudo`, a login, a setting only they can change), whoever merged:
+     say it in the first line of the description, with `--run` when it
+     is one command;
    - `done` when the merge came from the user: they merged it
      themselves, ordered it in this session (a message they typed, an
      explicit « merge » or `--force`), or through an order on the item
@@ -237,8 +252,8 @@ PR's media and of the tab.
    straight to the default branch) its commits
    (`--link "link|Commits|https://github.com/<owner>/<repo>/compare/<a>...<b>"`)
    and the CI run announced green (`--link "chart|CI verte|<run URL>"`).
-   What is left to do is a ticket link or, with `--status waiting`, an
-   `--option`, not a closing sentence. `navette post` warns on an
+   What is left to do is a `remaining` point, as above, not a closing
+   sentence. `navette post` warns on an
    `unread` post without any link (`result_without_link`), not on a
    `done` one: link it all the same. It also warns on a URL of the
    description missing from the links (`url_not_in_links`).
@@ -317,5 +332,5 @@ PR's media and of the tab.
 
 One line per step: PR state (and rebase/merge done in step 3), worktree
 removed, branch deleted, databases dropped, orphan databases dropped,
-media trashed (counts from `gh-media-log`), inbox item set to unread, tab
+media trashed (counts from `gh-media-log`), inbox item posted (its status), tab
 or pane closed (or why each one was skipped).
