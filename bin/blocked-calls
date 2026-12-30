@@ -1,0 +1,832 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require 'csv'
+require 'fileutils'
+require 'ipaddr'
+require 'json'
+require 'open3'
+require 'optparse'
+require 'time'
+require 'uri'
+
+Encoding.default_external = Encoding::UTF_8
+
+module BlockedCalls
+  SENTRY_URL = 'https://errors.data.gouv.fr/api/0'
+  SENTRY_PROJECT = 'sentry/siade-backend'
+  SEARCH = '"Call blocked"'
+  SEARCH_PERIOD = '14d'
+  PAGE_LIMIT = 10
+  EVENT_PAGE_LIMIT = 3
+  REMEMBERED_EVENTS = 400
+  EVENT_OVERLAP = 600
+  REQUEST_TIMEOUT = 20
+  DEADLINE_MARGIN = 20
+  DEFAULT_BUDGET = 240
+
+  KEY_PREFIX = 'blocked-call:apistration:'
+  BURST_KEY = "#{KEY_PREFIX}burst"
+  ITEM_TYPE = 'blocked-call'
+  MARKER = 'Relevé du job ags blocked-calls'
+  ITEMS_PER_RUN = 10
+  REFRESH_AFTER = 6 * 3600
+  QUIET_PERIOD = 8 * 24 * 3600
+  FORGET_AFTER = 180 * 24 * 3600
+  REPEATED_REPORTS = 3
+  LISTED_IPS = 10
+  LISTED_CALLERS = 40
+  NETWORK_LOOKUPS_PER_RUN = 20
+
+  TITLE = /\ACall blocked, (?<reason>[^:]+): (?<caller>.+)\z/.freeze
+  REASONS = {
+    'IP not in the allowed list' => 'ip_not_allowed',
+    'IP located abroad' => 'country_not_allowed',
+    'habilitation suspended' => 'authorization_request_suspended'
+  }.freeze
+  REASON_LABELS = {
+    'ip_not_allowed' => 'IP absente de la liste autorisée',
+    'country_not_allowed' => "IP située à l'étranger",
+    'authorization_request_suspended' => 'habilitation suspendue'
+  }.freeze
+  LINK_LABELS = {
+    'ip_not_allowed' => 'Sentry : IP non autorisée',
+    'country_not_allowed' => "Sentry : IP à l'étranger",
+    'authorization_request_suspended' => 'Sentry : suspendue'
+  }.freeze
+  OPTIONS = {
+    'ip_not_allowed' => ["Préparer le script qui autorise l'IP", "prépare le script qui autorise l'IP"],
+    'country_not_allowed' => ["Préparer le script qui autorise l'étranger", "prépare le script qui autorise l'étranger"],
+    'authorization_request_suspended' => ["Préparer le script qui réactive l'habilitation", "prépare le script qui réactive l'habilitation"]
+  }.freeze
+  LIFT_OPTION = ["Préparer le script qui retire la liste d'IP", "prépare le script qui retire la liste d'IP"].freeze
+  EDITOR_OPTION = ["Préparer le script qui ajoute l'IP à l'éditeur", "prépare le script qui ajoute l'IP à l'éditeur"].freeze
+  MAIL_OPTION = ['Rédiger le mail au client', 'rédige le mail au client'].freeze
+
+  class Outage < StandardError; end
+  class OutOfTime < StandardError; end
+
+  module Clock
+    module_function
+
+    def now
+      forced = ENV['BLOCKED_CALLS_NOW'].to_s
+      forced.empty? ? Time.now : Time.iso8601(forced)
+    end
+
+    def display(iso)
+      Time.iso8601(iso).getlocal.strftime('%d/%m à %H:%M')
+    end
+  end
+
+  class Deadline
+    def initialize
+      given = ENV['AGS_PRECHECK_DEADLINE'].to_s
+      @at = given.empty? ? Time.now.to_i + DEFAULT_BUDGET : given.to_i
+    end
+
+    def reached?
+      Time.now.to_i >= @at - DEADLINE_MARGIN
+    end
+  end
+
+  class Sentry
+    def initialize(token, deadline)
+      @token = token
+      @deadline = deadline
+    end
+
+    def blocked_call_issues
+      pages("/projects/#{SENTRY_PROJECT}/issues/", { query: SEARCH, statsPeriod: SEARCH_PERIOD }, PAGE_LIMIT)
+        .select { |issue| issue['title'].to_s.start_with?('Call blocked') }
+    end
+
+    def events(issue_id)
+      pages("/issues/#{Integer(issue_id)}/events/", { full: 'true' }, EVENT_PAGE_LIMIT) { |page| yield page }
+    end
+
+    private
+
+    def pages(path, params, limit)
+      collected = []
+      cursor = nil
+      limit.times do
+        page, cursor = get(path, cursor ? params.merge(cursor: cursor) : params)
+        collected.concat(page)
+        return collected if cursor.nil? || (block_given? && yield(page))
+      end
+      Report.warning("Sentry : plus de #{limit} pages sur #{path}, la suite n'est pas lue")
+      collected
+    end
+
+    def get(path, params)
+      raise OutOfTime if @deadline.reached?
+
+      url = "#{SENTRY_URL}#{path}?#{URI.encode_www_form(params)}"
+      Report.progress("GET #{path}")
+      output, status = Open3.capture2(
+        'curl', '-sS', '-i', '--http1.1', '--max-time', REQUEST_TIMEOUT.to_s, '-K', '-', url,
+        stdin_data: "header = \"Authorization: Bearer #{@token}\"\n", err: File::NULL
+      )
+      raise Outage, "Sentry injoignable (curl #{status.exitstatus})" unless status.success?
+
+      read(output)
+    end
+
+    def read(output)
+      head, body = output.b.split(/\r?\n\r?\n/, 2)
+      code = head[/\AHTTP\S+ (\d{3})/, 1].to_i
+      raise "Sentry refuse le jeton de lecture (HTTP #{code})" if [401, 403].include?(code)
+      raise Outage, "Sentry répond HTTP #{code}" if code == 429 || code >= 500 || code.zero?
+      raise "Sentry répond HTTP #{code}" unless code == 200
+
+      page = JSON.parse(body.to_s.dup.force_encoding(Encoding::UTF_8))
+      raise Outage, 'Sentry répond autre chose qu une liste' unless [*page] == page
+
+      [page, head[/rel="next"; results="true"; cursor="([^"]+)"/, 1]]
+    rescue JSON::ParserError
+      raise Outage, 'Sentry répond un contenu illisible'
+    end
+  end
+
+  class Navette
+    def initialize(team, target, dry_run)
+      @team = team
+      @target = target
+      @dry_run = dry_run
+    end
+
+    def items
+      output, status = Open3.capture2(environment, 'navette', 'items', '--json', '--team', @team, '--key-prefix', KEY_PREFIX)
+      raise Outage, 'navette injoignable, items non lus' unless status.success?
+
+      JSON.parse(output).each_with_object({}) { |item, index| index[item.fetch('key')] = item }
+    rescue JSON::ParserError
+      raise Outage, 'navette répond un contenu illisible'
+    end
+
+    def written_by_job?(key)
+      output, status = Open3.capture2(environment, 'navette', 'show', key)
+      status.success? && output.include?(MARKER)
+    end
+
+    def post(key, message)
+      arguments = arguments_of(key, message)
+      return puts(JSON.pretty_generate(arguments), '') || true if @dry_run
+
+      _, error, status = Open3.capture3(environment, 'navette', 'post', *arguments, stdin_data: JSON.generate(message.fetch(:sentence)))
+      Report.failure("navette post #{key} : #{error.strip[0, 300]}") unless status.success?
+      status.success?
+    end
+
+    private
+
+    def arguments_of(key, message)
+      options = message.fetch(:options)
+      [
+        '--key', key, '--team', @team, '--type', ITEM_TYPE,
+        '--title', message.fetch(:title), '--description', message.fetch(:description),
+        *(['--status', message[:status]] if message[:status]),
+        *message.fetch(:links).flat_map { |link| ['--link', link] },
+        *options.flat_map { |label| ['--option', label] },
+        *(['--target', "dispatch:#{@target}"] if options.any?),
+        *('--notify' if message[:notify]),
+        '--sentence', '-'
+      ]
+    end
+
+    def environment
+      { 'HERDR_PANE_ID' => nil, 'CLAUDE_CODE_BRIDGE_SESSION_ID' => nil }
+    end
+  end
+
+  class Networks
+    def initialize(cache)
+      @cache = cache
+      @lookups = 0
+    end
+
+    def name(address)
+      @cache.fetch(address) do
+        found = lookup(address)
+        found.nil? ? nil : @cache[address] = found
+      end
+    end
+
+    private
+
+    def lookup(address)
+      return if @lookups >= NETWORK_LOOKUPS_PER_RUN || !public?(address)
+
+      @lookups += 1
+      output, _, status = Open3.capture3('curl', '-sS', '--max-time', '5', "telnet://whois.cymru.com:43", stdin_data: " -v #{address}\r\n")
+      row = output.b.force_encoding(Encoding::UTF_8).scrub('').lines.last.to_s.split('|').map(&:strip)
+      Text.plain(row.last, 60) if row.size == 7 && row.first.match?(/\A\d+/) && (status.success? || row.last)
+    rescue SystemCallError
+      nil
+    end
+
+    def public?(address)
+      parsed = IPAddr.new(address)
+      !parsed.private? && !parsed.loopback? && !parsed.link_local?
+    end
+  end
+
+  class Volumes
+    FILES = { 'habilitations-sans-editeur-4-ip-max.csv' => 'appels depuis juillet', 'ip-propres-habilitations.csv' => 'appels_depuis_oct' }.freeze
+
+    def initialize(directory)
+      @directory = directory
+    end
+
+    def calls(datapass_id)
+      totals[datapass_id]
+    end
+
+    private
+
+    def totals
+      @totals ||= FILES.map { |file, column| read(File.join(@directory, file), column) }
+                       .reduce { |known, other| known.merge(other) { |_, one, two| [one, two].max } }
+    end
+
+    def read(path, column)
+      return {} unless File.file?(path)
+
+      CSV.foreach(path, headers: true, col_sep: ';').each_with_object({}) do |row, sums|
+        sums[row['habilitation']] = sums.fetch(row['habilitation'], 0) + row[column].to_i
+      end
+    rescue CSV::MalformedCSVError => e
+      Report.warning("#{File.basename(path)} illisible : #{e.class}")
+      {}
+    end
+  end
+
+  module Text
+    module_function
+
+    def plain(value, limit = 80)
+      value.to_s.gsub(/[^\p{L}\p{N} .,'&()_#+-]/, ' ').squeeze(' ').strip[0, limit]
+    end
+
+    def code(value, limit = 120)
+      value.to_s.gsub(/[^A-Za-z0-9_\/#.-]/, '')[0, limit]
+    end
+
+    def slug(value)
+      value.to_s.unicode_normalize(:nfd).gsub(/\p{Mn}/, '').downcase.gsub(/[^a-z0-9]+/, '-').gsub(/\A-|-\z/, '')[0, 60]
+    end
+
+    def thousands(number)
+      number.to_s.reverse.scan(/\d{1,3}/).join(' ').reverse
+    end
+
+    def count(number, singular, plural = "#{singular}s")
+      "#{number} #{number > 1 ? plural : singular}"
+    end
+  end
+
+  module Report
+    module_function
+
+    def warning(message)
+      path = ENV['AGS_PRECHECK_WARNINGS'].to_s
+      path.empty? ? warn("warning: #{message}") : append(path, message)
+    end
+
+    def progress(message)
+      path = ENV['AGS_PRECHECK_LOG'].to_s
+      append(path, "#{Time.now.utc.strftime('%H:%M:%S')} #{message}") unless path.empty?
+    end
+
+    def failure(message)
+      failures << message
+    end
+
+    def failures
+      @failures ||= []
+    end
+
+    def append(path, line)
+      File.write(path, "#{line}\n", mode: 'a')
+    end
+  end
+
+  class Memory
+    attr_reader :issues, :callers, :networks
+
+    def initialize(directory, dry_run)
+      @path = File.join(directory, 'blocked-calls.json')
+      @dry_run = dry_run
+      stored = File.exist?(@path) ? JSON.parse(File.read(@path)) : {}
+      @issues = stored.fetch('issues', {})
+      @callers = stored.fetch('callers', {})
+      @networks = stored.fetch('networks', {})
+      @burst = stored.fetch('burst', false)
+    end
+
+    attr_accessor :burst
+
+    def save
+      return if @dry_run
+
+      forget
+      FileUtils.mkdir_p(File.dirname(@path))
+      File.write("#{@path}.new", JSON.pretty_generate(issues: issues, callers: callers, networks: networks, burst: burst))
+      File.rename("#{@path}.new", @path)
+    end
+
+    private
+
+    def forget
+      limit = (Clock.now - FORGET_AFTER).utc.iso8601
+      callers.delete_if { |_, caller| caller['last'].to_s < limit }
+      issues.delete_if { |_, issue| issue['last_seen'].to_s < limit }
+      kept = callers.values.flat_map { |caller| caller['ips'].keys }
+      networks.select! { |address, _| kept.include?(address) }
+    end
+  end
+
+  class Caller
+    def self.identify(name)
+      case name
+      when /\ADataPass (?<number>[A-Za-z0-9-]{1,40})\z/
+        { 'kind' => 'datapass', 'id' => $~[:number], 'key' => "#{KEY_PREFIX}datapass-#{$~[:number]}" }
+      when /\Ahabilitation (?<uuid>\h{8}-[\h-]{27}), no DataPass number\z/
+        { 'kind' => 'habilitation', 'id' => $~[:uuid], 'key' => "#{KEY_PREFIX}habilitation-#{$~[:uuid]}" }
+      when /\Aeditor (?<editor>.*), no habilitation resolved\z/
+        editor = Text.plain($~[:editor])
+        { 'kind' => 'editor', 'id' => editor, 'key' => "#{KEY_PREFIX}editor-#{Text.slug(editor).then { |slug| slug.empty? ? 'inconnu' : slug }}" }
+      end
+    end
+
+    def initialize(data)
+      @data = data
+      @data['ips'] ||= {}
+      @data['reasons'] ||= {}
+      @data['endpoints'] ||= []
+    end
+
+    attr_reader :data
+
+    def key
+      data['key']
+    end
+
+    def datapass_id
+      data['id'] if data['kind'] == 'datapass'
+    end
+
+    def editor?
+      data['kind'] == 'editor'
+    end
+
+    def name
+      { 'datapass' => "DataPass #{data['id']}", 'habilitation' => "Habilitation #{data['id'][0, 8]}", 'editor' => "Éditeur #{data['id']}" }.fetch(data['kind'])
+    end
+
+    def see_issue(reason, issue)
+      known = data['reasons'][reason] ||= { 'first' => issue['firstSeen'] }
+      known['url'] = issue['permalink'].to_s[%r{\Ahttps://errors\.data\.gouv\.fr/[A-Za-z0-9/_-]+\z}]
+    end
+
+    def see_event(reason, blocked, at)
+      data['resumed_at'] = at if data['last'] && Time.iso8601(at) - Time.iso8601(data['last']) >= QUIET_PERIOD
+      data['first'] = [data['first'], at].compact.min
+      data['last'] = [data['last'], at].compact.max
+      data['editor'] = Text.plain(blocked['editor_name']) if blocked['editor_name']
+      data['editor_id'] = blocked['editor_id'] if blocked['editor_id'].to_s.match?(/\A[\h-]{36}\z/)
+      endpoint = Text.code(blocked['endpoint'])
+      data['endpoints'] |= [endpoint] unless endpoint.empty?
+      see_ip(reason, blocked, at)
+    end
+
+    def ips
+      data['ips']
+    end
+
+    def reasons
+      data['reasons'].keys
+    end
+
+    def suspended?
+      reasons.include?('authorization_request_suspended')
+    end
+
+    def reports
+      ips.values.sum { |ip| ip['reports'] }
+    end
+
+    def verdict
+      return 'suspended' if suspended?
+
+      reports >= REPEATED_REPORTS ? 'moved' : 'isolated'
+    end
+
+    def reported
+      data['reported']
+    end
+
+    def news?
+      return true if reported.nil?
+
+      changed? || no_longer_isolated? || data['resumed_at'].to_s > reported['last'].to_s
+    end
+
+    def no_longer_isolated?
+      reported['verdict'] == 'isolated' && verdict != 'isolated'
+    end
+
+    def changed?
+      (ips.keys - reported['ips']).any? || (reasons - reported['reasons']).any?
+    end
+
+    def outdated?
+      return true if reported.nil? || changed? || verdict != reported['verdict']
+
+      data['last'] > reported['last'] && Clock.now - Time.iso8601(reported['at']) >= REFRESH_AFTER
+    end
+
+    def mark_reported
+      data['reported'] = {
+        'ips' => ips.keys, 'reasons' => reasons, 'verdict' => verdict,
+        'last' => data['last'], 'at' => Clock.now.utc.iso8601
+      }
+    end
+
+    private
+
+    def see_ip(reason, blocked, at)
+      address = IPAddr.new(blocked['ip'].to_s).to_s
+      ip = ips[address] ||= { 'reports' => 0, 'first' => at, 'reasons' => [] }
+      ip['reports'] += 1
+      ip['first'] = [ip['first'], at].min
+      ip['last'] = [ip['last'], at].compact.max
+      ip['reasons'] |= [reason]
+      ip['country'] = blocked['ip_country'].to_s[/\A[A-Z]{2}\z/] || ip['country']
+    rescue IPAddr::Error
+      Report.warning("signalement sans IP lisible pour #{name}")
+    end
+  end
+
+  class Message
+    def initialize(caller, networks, calls)
+      @caller = caller
+      @networks = networks
+      @calls = calls
+    end
+
+    def to_h
+      { title: title, description: description, links: links, options: options.map(&:first), sentence: sentence }
+    end
+
+    private
+
+    attr_reader :caller
+
+    def title
+      {
+        'suspended' => "#{caller.name}, suspendue : appelle encore",
+        'moved' => "#{caller.name} bloqué : IP sans doute changée",
+        'isolated' => "#{caller.name} bloqué : appel isolé"
+      }.fetch(caller.verdict)
+    end
+
+    def description
+      [expected, facts.map { |fact| "- #{fact}" }.join("\n"), ips_table, note].compact.join("\n\n")
+    end
+
+    def expected
+      case caller.verdict
+      when 'suspended'
+        "**Décide : réactiver l'habilitation ou prévenir le client.** Appel d'une habilitation suspendue : elle sert encore."
+      when 'moved'
+        "**Décide : autoriser l'IP ou écrire au client.** Le client a sans doute changé d'IP : les refus se répètent."
+      else
+        "**Vérifie, puis classe si rien ne suit.** Appel isolé à ce stade : moins de #{REPEATED_REPORTS} signalements."
+      end
+    end
+
+    def facts
+      [
+        "**Motif** : #{caller.reasons.map { |reason| REASON_LABELS.fetch(reason) }.join(' ; ')}",
+        ("**Éditeur** : #{caller.data['editor']}" if caller.data['editor'] && !caller.editor?),
+        ("**Endpoint** : #{caller.data['endpoints'].last(3).map { |endpoint| "`#{endpoint}`" }.join(', ')}" if caller.data['endpoints'].any?),
+        "**Premier blocage** : #{Clock.display(caller.data['first'])}, **dernier** : #{Clock.display(caller.data['last'])}",
+        ("**Taille** : au moins #{Text.thousands(@calls)} appels depuis juillet, relevé du 30/12" if @calls)
+      ].compact
+    end
+
+    def ips_table
+      recent = caller.ips.sort_by { |_, ip| ip['last'] }.reverse
+      rows = recent.first(LISTED_IPS).map do |address, ip|
+        "| `#{address}` | #{ip['country'] || '?'} | #{@networks.name(address) || '?'} | #{ip['reports']} | #{Clock.display(ip['last'])} |"
+      end
+      rows << "| et #{recent.size - LISTED_IPS} autres | | | | |" if recent.size > LISTED_IPS
+      ['| IP refusée | Pays | Réseau | Signalements | Dernier |', '|---|---|---|---|---|', *rows].join("\n")
+    end
+
+    def note
+      extra = issue_links.drop(2).map { |label, url| " [#{label}](#{url})." }.join
+      "#{MARKER}. Sentry reçoit au plus un signalement par heure et par IP : ce n'est pas le nombre d'appels refusés.#{extra}"
+    end
+
+    def links
+      ["link|#{caller.editor? ? 'Fiche éditeur' : 'Fiche admin'}|#{admin_url}", *issue_links.first(2).map { |label, url| "chart|#{label}|#{url}" }]
+    end
+
+    def issue_links
+      caller.data['reasons'].map { |reason, issue| [LINK_LABELS.fetch(reason), issue['url']] }.select(&:last)
+    end
+
+    def admin_url
+      host = caller.data['endpoints'].last.to_s.start_with?('api_particulier') ? 'particulier' : 'entreprise'
+      base = "https://#{host}.api.gouv.fr/admin"
+      case caller.data['kind']
+      when 'datapass' then "#{base}/habilitations?#{URI.encode_www_form('q[external_id_eq]' => caller.data['id'])}"
+      when 'habilitation' then "#{base}/habilitations/#{caller.data['id']}"
+      else ["#{base}/editors", caller.data['editor_id']].compact.join('/')
+      end
+    end
+
+    def options
+      return [EDITOR_OPTION, MAIL_OPTION] if caller.editor?
+
+      choices = caller.reasons.map { |reason| OPTIONS.fetch(reason) }
+      choices << LIFT_OPTION if caller.reasons.include?('ip_not_allowed')
+      choices << MAIL_OPTION
+    end
+
+    def sentence
+      {
+        clauses: ["Pour #{caller.name},", '{suite}.'],
+        words: { suite: { options: true, says: options.to_h, empty: 'choisis la suite' } }
+      }
+    end
+  end
+
+  class BurstMessage
+    def initialize(waiting, created, calls)
+      @waiting = waiting
+      @created = created
+      @calls = calls
+    end
+
+    def to_h
+      { title: title, description: description, links: [], options: [], status: 'unread', sentence: { clauses: ["Rien à faire ici : #{summary}."], words: {} } }
+    end
+
+    private
+
+    def title
+      @waiting.empty? ? 'Vague de blocages : tous les items sont créés' : "Vague de blocages : #{@waiting.size + @created} habilitations d'un coup"
+    end
+
+    def summary
+      return 'chaque habilitation bloquée a maintenant son item' if @waiting.empty?
+
+      "#{Text.count(@waiting.size, 'habilitation bloquée attend', 'habilitations bloquées attendent')} encore son item"
+    end
+
+    def description
+      return "Chaque habilitation bloquée a maintenant son item.\n\n#{MARKER}." if @waiting.empty?
+
+      [
+        "**Beaucoup d'habilitations sont bloquées d'un coup : cherche d'abord une cause commune.** #{@created} items créés à ce passage, #{@waiting.size} à venir, #{ITEMS_PER_RUN} par passage, les plus gros clients d'abord.",
+        common_causes,
+        "En attente d'un item :\n\n#{list}",
+        "#{MARKER}."
+      ].compact.join("\n\n")
+    end
+
+    def common_causes
+      shared = [['IP', tally { |caller| caller.ips.keys }], ['éditeur', tally { |caller| [caller.data['editor']].compact }]]
+      lines = shared.flat_map { |label, counts| counts.map { |value, count| "- #{label} `#{value.delete('`')}` : #{count} habilitations" } }
+      "Points communs :\n\n#{lines.join("\n")}" if lines.any?
+    end
+
+    def tally(&values)
+      @waiting.flat_map(&values).tally.select { |_, count| count > 1 }.max_by(5, &:last)
+    end
+
+    def list
+      rows = @waiting.first(LISTED_CALLERS).map do |caller|
+        calls = @calls.calls(caller.datapass_id)
+        "- #{caller.name} : #{REASON_LABELS.fetch(caller.reasons.last)}#{", #{Text.thousands(calls)} appels" if calls}"
+      end
+      rows << "- et #{@waiting.size - LISTED_CALLERS} autres" if @waiting.size > LISTED_CALLERS
+      rows.join("\n")
+    end
+  end
+
+  class Watch
+    def initialize(options)
+      @options = options
+      @deadline = Deadline.new
+      @memory = Memory.new(options.fetch(:state_dir), options[:dry_run])
+      @navette = Navette.new(options.fetch(:team), options.fetch(:target), options[:dry_run])
+      @networks = Networks.new(@memory.networks)
+      @volumes = Volumes.new(options.fetch(:volumes_dir))
+      @tally = Hash.new(0)
+    end
+
+    def run
+      collect
+      publish(@navette.items)
+      @memory.save
+      conclude
+    rescue Outage => e
+      puts e.message
+      75
+    end
+
+    private
+
+    def collect
+      sentry = Sentry.new(File.read(@options.fetch(:token_file)).strip, @deadline)
+      skipped = 0
+      sentry.blocked_call_issues.each do |issue|
+        read_issue(sentry, issue)
+      rescue OutOfTime
+        skipped += 1
+      end
+      Report.warning("temps écoulé : #{skipped} issues Sentry lues au prochain passage") if skipped.positive?
+    rescue OutOfTime
+      raise Outage, 'Sentry trop lent, liste des issues non lue'
+    end
+
+    def read_issue(sentry, issue)
+      reason, caller = identify(issue)
+      return if caller.nil?
+
+      known = @memory.issues[issue['id']] || { 'seen' => [] }
+      return if known['last_seen'] == issue['lastSeen'] && known['count'] == issue['count']
+
+      fresh = fresh_events(sentry, issue['id'], known)
+      caller.see_issue(reason, issue)
+      fresh.sort_by { |event| event['dateCreated'] }.each do |event|
+        caller.see_event(reason, event.dig('contexts', 'Blocked call') || {}, event['dateCreated'])
+      end
+      remember(issue, known, fresh, caller)
+    end
+
+    def remember(issue, known, fresh, caller)
+      @memory.callers[caller.key] = caller.data if caller.data['last']
+      @memory.issues[issue['id']] = {
+        'last_seen' => issue['lastSeen'], 'count' => issue['count'],
+        'newest' => [known['newest'], *fresh.map { |event| event['dateCreated'] }].compact.max,
+        'seen' => (known['seen'] + fresh.map { |event| event['eventID'] }).last(REMEMBERED_EVENTS)
+      }
+    end
+
+    def identify(issue)
+      match = TITLE.match(issue['title'].to_s)
+      reason = REASONS[match[:reason]] if match
+      identity = Caller.identify(match[:caller]) if reason
+      if identity.nil?
+        Report.warning("issue Sentry #{issue['id']} au titre inconnu, non suivie")
+        return
+      end
+      [reason, Caller.new(@memory.callers[identity['key']] || identity)]
+    end
+
+    def fresh_events(sentry, issue_id, known)
+      floor = known['newest'] ? (Time.iso8601(known['newest']) - EVENT_OVERLAP).utc.iso8601 : ''
+      sentry.events(issue_id) { |page| page.any? { |event| event['dateCreated'] < floor } }
+            .select { |event| event['dateCreated'] >= floor }
+            .reject { |event| known['seen'].include?(event['eventID']) }
+            .uniq { |event| event['eventID'] }
+    end
+
+    def publish(items)
+      callers = @memory.callers.values.map { |data| Caller.new(data) }
+      due = callers.select { |caller| due?(caller, items[caller.key]) }.sort_by { |caller| [-calls(caller), -caller.reports, caller.key] }
+      refresh(callers.select { |caller| refreshable?(caller, items[caller.key]) })
+      created, waiting = due.first(ITEMS_PER_RUN), due.drop(ITEMS_PER_RUN)
+      announce_burst(waiting, created.size, items[BURST_KEY])
+      created.each { |caller| open_item(caller, items[caller.key], waiting.any?) }
+    end
+
+    def due?(caller, item)
+      return caller.news? if item.nil?
+      return false unless item['status'] == 'done'
+
+      if caller.reported.nil?
+        caller.mark_reported
+        return false
+      end
+      caller.news?
+    end
+
+    def refreshable?(caller, item)
+      item && item['status'] == 'waiting' && caller.outdated?
+    end
+
+    def refresh(callers)
+      callers.each do |caller|
+        next unless @navette.written_by_job?(caller.key)
+
+        @tally[:refreshed] += 1 if post(caller, {})
+      end
+    end
+
+    def open_item(caller, item, burst)
+      notify = !burst && calls(caller) >= @options.fetch(:big_client_calls)
+      @tally[item ? :reopened : :created] += 1 if post(caller, status: 'waiting', notify: notify)
+    end
+
+    def post(caller, extra)
+      return Report.warning("temps écoulé : item de #{caller.name} au prochain passage") if @deadline.reached?
+
+      posted = @navette.post(caller.key, Message.new(caller, @networks, @volumes.calls(caller.datapass_id)).to_h.merge(extra))
+      caller.mark_reported if posted
+      @memory.save
+      posted
+    end
+
+    def announce_burst(waiting, created, item)
+      return if waiting.empty? && !@memory.burst
+
+      dismissed = @memory.burst && item && item['status'] == 'done'
+      starting = !@memory.burst
+      posted = dismissed || @navette.post(BURST_KEY, BurstMessage.new(waiting, created, @volumes).to_h.merge(notify: starting))
+      @memory.burst = waiting.any? if posted
+      @tally[:waiting] = waiting.size
+    end
+
+    def calls(caller)
+      @volumes.calls(caller.datapass_id).to_i
+    end
+
+    def conclude
+      if Report.failures.any?
+        warn Report.failures.join("\n")
+        return 2
+      end
+      puts summary
+      1
+    end
+
+    def summary
+      labels = { created: 'créés', reopened: 'rouverts', refreshed: 'mis à jour', waiting: 'en attente du prochain passage' }
+      done = labels.select { |name, _| @tally[name].positive? }.map { |name, label| "#{@tally[name]} #{label}" }
+      done.empty? ? 'aucun nouveau blocage' : "items : #{done.join(', ')}"
+    end
+  end
+
+  module CLI
+    USAGE = <<~TEXT
+      Usage: blocked-calls [OPTIONS]
+
+      Open one navette item per API habilitation whose calls are blocked,
+      from the « Call blocked » issues of Sentry. Read-only on Sentry.
+      Meant as the precheck of an ags job without agent: it does the whole
+      work, then exits 1 so that ags records a skip and runs nothing.
+
+      An item waiting for the user is refreshed in place, unless a session
+      rewrote it. An archived one comes back only for another IP, another
+      reason, an isolated call that turns out to repeat, or calls blocked
+      again after #{QUIET_PERIOD / 86_400} quiet days. Past
+      #{ITEMS_PER_RUN} new items in one run, a summary item says so and the rest
+      follows in the next runs.
+
+      Exit status: 1 done, summary on stdout; 75 Sentry or navette is down,
+      nothing posted; 2 error, on stderr.
+
+      Options:
+    TEXT
+
+    module_function
+
+    def parse(arguments)
+      options = {
+        team: 'dinum',
+        target: Dir.pwd,
+        token_file: '.sentry_token',
+        state_dir: ENV['AGS_JOB_STATE_DIR'].to_s,
+        volumes_dir: File.join(Dir.home, 'share/secu-apistration'),
+        big_client_calls: 100_000,
+        dry_run: false
+      }
+      parser(options).parse!(arguments)
+      abort 'blocked-calls: --state-dir or $AGS_JOB_STATE_DIR is required' if options[:state_dir].empty?
+      options
+    end
+
+    def parser(options)
+      OptionParser.new do |parser|
+        parser.banner = USAGE
+        parser.on('--team SLUG', 'navette team of the items (default dinum)') { |value| options[:team] = value }
+        parser.on('--target DIR', 'where a click on an item opens a session (default: current directory)') { |value| options[:target] = File.expand_path(value) }
+        parser.on('--token-file FILE', 'Sentry read token (default .sentry_token)') { |value| options[:token_file] = value }
+        parser.on('--state-dir DIR', 'memory of the job (default $AGS_JOB_STATE_DIR)') { |value| options[:state_dir] = value }
+        parser.on('--volumes-dir DIR', 'CSV files giving the calls of each habilitation') { |value| options[:volumes_dir] = value }
+        parser.on('--big-client-calls N', Integer, 'notify the chat from this many calls (default 100000)') { |value| options[:big_client_calls] = value }
+        parser.on('--dry-run', 'print the posts, write nothing') { options[:dry_run] = true }
+        parser.on('-h', '--help', 'show this help') { puts(parser) || exit }
+      end
+    end
+  end
+end
+
+exit BlockedCalls::Watch.new(BlockedCalls::CLI.parse(ARGV)).run if $PROGRAM_NAME == __FILE__

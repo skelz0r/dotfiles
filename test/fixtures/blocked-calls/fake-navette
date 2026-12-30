@@ -1,0 +1,25 @@
+#!/usr/bin/env ruby
+require 'json'
+path = ENV.fetch('FAKE_NAVETTE_ITEMS')
+items = File.exist?(path) ? JSON.parse(File.read(path)) : {}
+command = ARGV.shift
+case command
+when 'items'
+  puts JSON.generate(items.values)
+when 'show'
+  puts items.fetch(ARGV.first).fetch('description')
+when 'post'
+  exit 1 if File.exist?("#{path}.down")
+  given = Hash.new { |hash, key| hash[key] = [] }
+  given[:notify] = ARGV.delete('--notify')
+  ARGV.each_slice(2) { |name, value| given[name.delete_prefix('--')] << value }
+  item = items[given['key'].first] ||= { 'key' => given['key'].first, 'status' => 'info', 'posts' => 0, 'notified' => 0 }
+  item['title'] = given['title'].first
+  item['description'] = given['description'].first
+  item['options'] = given['option']
+  item['links'] = given['link']
+  item['status'] = given['status'].first if given['status'].any?
+  item['posts'] += 1
+  item['notified'] += 1 if given[:notify]
+  File.write(path, JSON.generate(items))
+end
