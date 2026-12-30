@@ -146,11 +146,6 @@ if [[ -s "$HOME/.bun/_bun" ]]; then
   source "$HOME/.bun/_bun"
 fi
 
-# Entire CLI shell completion
-if command -v entire > /dev/null; then
-  source <(entire completion zsh)
-fi
-
 command -v ags >/dev/null && source <(ags completion zsh)
 
 # Optional local tools
