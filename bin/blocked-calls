@@ -38,6 +38,8 @@ module BlockedCalls
   LISTED_CALLERS = 40
   NETWORK_LOOKUPS_PER_RUN = 20
 
+  MASKED_IP = '[ip]'
+
   TITLE = /\ACall blocked, (?<reason>[^:]+): (?<caller>.+)\z/.freeze
   REASONS = {
     'IP not in the allowed list' => 'ip_not_allowed',
@@ -457,7 +459,7 @@ module BlockedCalls
     private
 
     def see_ip(reason, blocked, at)
-      address = IPAddr.new(blocked['ip'].to_s).to_s
+      address = blocked['ip'] == MASKED_IP ? MASKED_IP : IPAddr.new(blocked['ip'].to_s).to_s
       ip = ips[address] ||= { 'reports' => 0, 'first' => at, 'reasons' => [] }
       ip['reports'] += 1
       ip['first'] = [ip['first'], at].min
@@ -493,7 +495,7 @@ module BlockedCalls
     end
 
     def description
-      [expected, facts.map { |fact| "- #{fact}" }.join("\n"), ips_table, note].compact.join("\n\n")
+      [expected, facts.map { |fact| "- #{fact}" }.join("\n"), ips_table, masked_ip_note, note].compact.join("\n\n")
     end
 
     def expected
@@ -520,10 +522,22 @@ module BlockedCalls
     def ips_table
       recent = caller.ips.sort_by { |_, ip| ip['last'] }.reverse
       rows = recent.first(LISTED_IPS).map do |address, ip|
-        "| `#{address}` | #{ip['country'] || '?'} | #{@networks.name(address) || '?'} | #{ip['reports']} | #{Clock.display(ip['last'])} |"
+        "| #{address_cell(address)} | #{ip['country'] || '?'} | #{network_cell(address)} | #{ip['reports']} | #{Clock.display(ip['last'])} |"
       end
       rows << "| et #{recent.size - LISTED_IPS} autres | | | | |" if recent.size > LISTED_IPS
       ['| IP refusée | Pays | Réseau | Signalements | Dernier |', '|---|---|---|---|---|', *rows].join("\n")
+    end
+
+    def address_cell(address)
+      address == MASKED_IP ? 'masquée par Sentry' : "`#{address}`"
+    end
+
+    def network_cell(address)
+      address == MASKED_IP ? '?' : @networks.name(address) || '?'
+    end
+
+    def masked_ip_note
+      "**IP à chercher dans les logs d'accès** : Sentry la masque, et plusieurs IP peuvent se cacher sur cette ligne." if caller.ips.key?(MASKED_IP)
     end
 
     def note
@@ -600,7 +614,7 @@ module BlockedCalls
     end
 
     def common_causes
-      shared = [['IP', tally { |caller| caller.ips.keys }], ['éditeur', tally { |caller| [caller.data['editor']].compact }]]
+      shared = [['IP', tally { |caller| caller.ips.keys - [MASKED_IP] }], ['éditeur', tally { |caller| [caller.data['editor']].compact }]]
       lines = shared.flat_map { |label, counts| counts.map { |value, count| "- #{label} `#{value.delete('`')}` : #{count} habilitations" } }
       "Points communs :\n\n#{lines.join("\n")}" if lines.any?
     end
@@ -786,7 +800,8 @@ module BlockedCalls
       An item waiting for the user is refreshed in place, unless a session
       rewrote it. An archived one comes back only for another IP, another
       reason, an isolated call that turns out to repeat, or calls blocked
-      again after #{QUIET_PERIOD / 86_400} quiet days. Past
+      again after #{QUIET_PERIOD / 86_400} quiet days. An IP that Sentry masks is counted
+      without being told apart from another masked one. Past
       #{ITEMS_PER_RUN} new items in one run, a summary item says so and the rest
       follows in the next runs.
 

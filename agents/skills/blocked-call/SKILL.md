@@ -28,7 +28,10 @@ handles the click.
    caller, the refused IPs with country and network, the Sentry links.
    For more, read-only, from the apistration checkout:
    `bin/sentry/events <issue id> --full`. Production data goes through
-   the `outis` skill only.
+   the `outis` skill only. An IP shown « masquée par Sentry » is in
+   neither the item nor Sentry: ask the user for it, from the access
+   logs, with `navette ask --key <key>` before a script that allows it.
+   Never write a script with a guessed IP.
 2. Do what the action says, below.
 3. Repost the key, `--status waiting`, what is expected in the first
    line, with a sentence and an `--option` per likely next order. Never

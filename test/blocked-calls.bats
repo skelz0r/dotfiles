@@ -85,6 +85,33 @@ set_item() {
   assert_contains "$(item datapass-11111 '.links[0]')" "https://particulier.api.gouv.fr/admin/habilitations?q%5Bexternal_id_eq%5D=11111"
 }
 
+@test "an IP masked by Sentry still counts, without a warning" {
+  blocked 1 "DataPass 11111" "[ip]" 2026-12-30T17:00:00Z
+  watch_calls
+  assert_equal "$output" "items : 1 créés"
+  assert_contains "$(item datapass-11111 .description)" "masquée par Sentry"
+  assert_contains "$(item datapass-11111 .description)" "logs d'accès"
+  assert_contains "$(item datapass-11111 .description)" "Appel isolé"
+  blocked 1 "DataPass 11111" "[ip]" 2026-12-30T18:00:00Z
+  blocked 1 "DataPass 11111" "[ip]" 2026-12-30T19:00:00Z
+  watch_calls
+  assert_contains "$(item datapass-11111 .description)" "a sans doute changé d'IP"
+  assert_equal "$(cat "$AGS_PRECHECK_WARNINGS" 2> /dev/null)" ""
+}
+
+@test "masked IPs are no common cause of a burst" {
+  for n in $(seq 1 13); do blocked "$n" "DataPass 100$n" "[ip]" 2026-12-30T19:00:00Z; done
+  watch_calls
+  assert_contains "$(item burst .title)" "13 habilitations d'un coup"
+  assert_not_contains "$(item burst .description)" "[ip]"
+}
+
+@test "an IP neither readable nor masked is warned about" {
+  blocked 1 "DataPass 11111" "not an IP" 2026-12-30T19:00:00Z
+  watch_calls
+  assert_contains "$(cat "$AGS_PRECHECK_WARNINGS")" "sans IP lisible"
+}
+
 @test "an item carries neither SIRET nor markup from Sentry" {
   blocked 1 "DataPass 11111" 192.0.2.1 2026-12-30T19:00:00Z
   watch_calls
