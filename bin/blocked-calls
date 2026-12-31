@@ -10,6 +10,8 @@ require 'optparse'
 require 'time'
 require 'uri'
 
+require_relative 'lib/ags_inbox'
+
 Encoding.default_external = Encoding::UTF_8
 
 module BlockedCalls
@@ -22,8 +24,6 @@ module BlockedCalls
   REMEMBERED_EVENTS = 400
   EVENT_OVERLAP = 600
   REQUEST_TIMEOUT = 20
-  DEADLINE_MARGIN = 20
-  DEFAULT_BUDGET = 240
 
   KEY_PREFIX = 'blocked-call:apistration:'
   BURST_KEY = "#{KEY_PREFIX}burst"
@@ -65,8 +65,12 @@ module BlockedCalls
   EDITOR_OPTION = ["Préparer le script qui ajoute l'IP à l'éditeur", "prépare le script qui ajoute l'IP à l'éditeur"].freeze
   MAIL_OPTION = ['Rédiger le mail au client', 'rédige le mail au client'].freeze
 
-  class Outage < StandardError; end
-  class OutOfTime < StandardError; end
+  Outage = AgsInbox::Outage
+  OutOfTime = AgsInbox::OutOfTime
+  Deadline = AgsInbox::Deadline
+  Navette = AgsInbox::Navette
+  Report = AgsInbox::Report
+  Text = AgsInbox::Text
 
   module Clock
     module_function
@@ -78,17 +82,6 @@ module BlockedCalls
 
     def display(iso)
       Time.iso8601(iso).getlocal.strftime('%d/%m à %H:%M')
-    end
-  end
-
-  class Deadline
-    def initialize
-      given = ENV['AGS_PRECHECK_DEADLINE'].to_s
-      @at = given.empty? ? Time.now.to_i + DEFAULT_BUDGET : given.to_i
-    end
-
-    def reached?
-      Time.now.to_i >= @at - DEADLINE_MARGIN
     end
   end
 
@@ -151,57 +144,6 @@ module BlockedCalls
     end
   end
 
-  class Navette
-    def initialize(team, target, dry_run)
-      @team = team
-      @target = target
-      @dry_run = dry_run
-    end
-
-    def items
-      output, status = Open3.capture2(environment, 'navette', 'items', '--json', '--team', @team, '--key-prefix', KEY_PREFIX)
-      raise Outage, 'navette injoignable, items non lus' unless status.success?
-
-      JSON.parse(output).each_with_object({}) { |item, index| index[item.fetch('key')] = item }
-    rescue JSON::ParserError
-      raise Outage, 'navette répond un contenu illisible'
-    end
-
-    def written_by_job?(key)
-      output, status = Open3.capture2(environment, 'navette', 'show', key)
-      status.success? && output.include?(MARKER)
-    end
-
-    def post(key, message)
-      arguments = arguments_of(key, message)
-      return puts(JSON.pretty_generate(arguments), '') || true if @dry_run
-
-      _, error, status = Open3.capture3(environment, 'navette', 'post', *arguments, stdin_data: JSON.generate(message.fetch(:sentence)))
-      Report.failure("navette post #{key} : #{error.strip[0, 300]}") unless status.success?
-      status.success?
-    end
-
-    private
-
-    def arguments_of(key, message)
-      options = message.fetch(:options)
-      [
-        '--key', key, '--team', @team, '--type', ITEM_TYPE,
-        '--title', message.fetch(:title), '--description', message.fetch(:description),
-        *(['--status', message[:status]] if message[:status]),
-        *message.fetch(:links).flat_map { |link| ['--link', link] },
-        *options.flat_map { |label| ['--option', label] },
-        *(['--target', "dispatch:#{@target}"] if options.any?),
-        *('--notify' if message[:notify]),
-        '--sentence', '-'
-      ]
-    end
-
-    def environment
-      { 'HERDR_PANE_ID' => nil, 'CLAUDE_CODE_BRIDGE_SESSION_ID' => nil }
-    end
-  end
-
   class Networks
     def initialize(cache)
       @cache = cache
@@ -261,56 +203,6 @@ module BlockedCalls
     rescue CSV::MalformedCSVError => e
       Report.warning("#{File.basename(path)} illisible : #{e.class}")
       {}
-    end
-  end
-
-  module Text
-    module_function
-
-    def plain(value, limit = 80)
-      value.to_s.gsub(/[^\p{L}\p{N} .,'&()_#+-]/, ' ').squeeze(' ').strip[0, limit]
-    end
-
-    def code(value, limit = 120)
-      value.to_s.gsub(/[^A-Za-z0-9_\/#.-]/, '')[0, limit]
-    end
-
-    def slug(value)
-      value.to_s.unicode_normalize(:nfd).gsub(/\p{Mn}/, '').downcase.gsub(/[^a-z0-9]+/, '-').gsub(/\A-|-\z/, '')[0, 60]
-    end
-
-    def thousands(number)
-      number.to_s.reverse.scan(/\d{1,3}/).join(' ').reverse
-    end
-
-    def count(number, singular, plural = "#{singular}s")
-      "#{number} #{number > 1 ? plural : singular}"
-    end
-  end
-
-  module Report
-    module_function
-
-    def warning(message)
-      path = ENV['AGS_PRECHECK_WARNINGS'].to_s
-      path.empty? ? warn("warning: #{message}") : append(path, message)
-    end
-
-    def progress(message)
-      path = ENV['AGS_PRECHECK_LOG'].to_s
-      append(path, "#{Time.now.utc.strftime('%H:%M:%S')} #{message}") unless path.empty?
-    end
-
-    def failure(message)
-      failures << message
-    end
-
-    def failures
-      @failures ||= []
-    end
-
-    def append(path, line)
-      File.write(path, "#{line}\n", mode: 'a')
     end
   end
 
@@ -638,7 +530,7 @@ module BlockedCalls
       @options = options
       @deadline = Deadline.new
       @memory = Memory.new(options.fetch(:state_dir), options[:dry_run])
-      @navette = Navette.new(options.fetch(:team), options.fetch(:target), options[:dry_run])
+      @navette = Navette.new(**options.slice(:team, :target, :dry_run).merge(key_prefix: KEY_PREFIX, type: ITEM_TYPE, marker: MARKER))
       @networks = Networks.new(@memory.networks)
       @volumes = Volumes.new(options.fetch(:volumes_dir))
       @tally = Hash.new(0)
