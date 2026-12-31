@@ -164,6 +164,7 @@ brew "lftp"
 brew "libelf"
 brew "libmagic"
 brew "libmatio"
+brew "libmaxminddb"
 brew "libpq", link: true
 brew "libvo-aacenc"
 brew "libxslt"

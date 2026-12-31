@@ -64,6 +64,7 @@ exempt() {
     shebang:bin/agent-screencast) return 0 ;;
     shebang:bin/ci-slot-report) return 0 ;;
     shebang:bin/cve-watch|shebang:bin/blocked-calls) return 0 ;;
+    shebang:bin/unfiltered-calls) return 0 ;;
     shebang:bin/find_and_replace) return 0 ;;
     shebang:bin/rubocop-ratchet) return 0 ;;
     shebang:bin/workflow-metrics) return 0 ;;
@@ -71,11 +72,13 @@ exempt() {
     strict:bin/battery) return 0 ;;
     strict:bin/ci-slot-report) return 0 ;;
     strict:bin/cve-watch|strict:bin/blocked-calls) return 0 ;;
+    strict:bin/unfiltered-calls) return 0 ;;
     strict:bin/rubocop-ratchet) return 0 ;;
     strict:bin/workflow-metrics) return 0 ;;
     shellcheck:bin/agent-screencast) return 0 ;;
     shellcheck:bin/ci-slot-report) return 0 ;;
     shellcheck:bin/cve-watch|shellcheck:bin/blocked-calls) return 0 ;;
+    shellcheck:bin/unfiltered-calls) return 0 ;;
     shellcheck:bin/find_and_replace) return 0 ;;
     shellcheck:bin/rubocop-ratchet) return 0 ;;
     shellcheck:bin/workflow-metrics) return 0 ;;

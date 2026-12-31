@@ -1,0 +1,12 @@
+#!/usr/bin/env ruby
+address = ARGV[ARGV.index('--ip') + 1]
+operator, country =
+  case address
+  when '192.0.2.50' then ['Google Ireland Limited', 'FR']
+  when '192.0.2.99' then ['Google LLC', nil]
+  when /\A192\.0\.2\./, '8.8.8.8' then ['Google LLC', 'FR']
+  when /\A198\.51\.100\./ then ['Example Cloud Inc', 'US']
+  when /\A203\.0\.113\./ then ['Other Hosting SAS', 'FR']
+  end
+value = ARGV.last == 'country_code' ? country : operator
+value ? puts("\n  \"#{value}\" <utf8_string>\n\n") : exit(6)

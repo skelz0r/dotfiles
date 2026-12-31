@@ -1,0 +1,743 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require 'digest'
+require 'fileutils'
+require 'json'
+require 'open3'
+require 'optparse'
+require 'time'
+
+require_relative 'lib/ags_inbox'
+
+Encoding.default_external = Encoding::UTF_8
+
+module UnfilteredCalls
+  SOURCE = 'apientreprise/dashboard'
+  EMPTY_LIST = '<TEXT_22d60779>'
+  DATAPASS_URL = 'https://datapass.api.gouv.fr/demandes'
+
+  HOUR = 3600
+  DAY = 24 * HOUR
+  SETTLING_TIME = 5 * 60
+  HISTORY = 180 * DAY
+  SILENCE = 90 * DAY
+  LARGE_GROUP = 10
+  LARGE_GROUP_SPAN = DAY
+  SMALL_GROUP_SPAN = 30 * DAY
+  EXPIRED_QUERIES_PER_RUN = 8
+
+  KEY_PREFIX = 'unfiltered-call:apistration:'
+  ITEM_TYPE = 'unfiltered-call'
+  MARKER = 'Relevé du job ags unfiltered-calls'
+  ITEMS_PER_RUN = 10
+  REFRESH_AFTER = 6 * HOUR
+  LISTED_IPS = 10
+  LISTED_OPERATORS = 5
+
+  DATABASES_URL = 'https://github.com/sapics/ip-location-db/releases/latest/download'
+  DATABASES = {
+    'dbip-asn.mmdb' => %w[autonomous_system_organization],
+    'geolite2-country.mmdb' => %w[country_code]
+  }.freeze
+  DATABASES_MAX_AGE = 7 * DAY
+  KNOWN_ADDRESS = '8.8.8.8'
+
+  FRENCH_TERRITORIES = %w[FR RE GP MQ GF YT NC PF PM BL MF WF TF].freeze
+  COUNTRIES = {
+    'FR' => 'France', 'US' => 'États-Unis', 'DE' => 'Allemagne', 'BE' => 'Belgique', 'NL' => 'Pays-Bas',
+    'IE' => 'Irlande', 'GB' => 'Royaume-Uni', 'CH' => 'Suisse', 'LU' => 'Luxembourg', 'ES' => 'Espagne',
+    'IT' => 'Italie', 'PT' => 'Portugal', 'PL' => 'Pologne', 'SE' => 'Suède', 'FI' => 'Finlande',
+    'NO' => 'Norvège', 'DK' => 'Danemark', 'AT' => 'Autriche', 'CZ' => 'Tchéquie', 'RO' => 'Roumanie',
+    'BG' => 'Bulgarie', 'UA' => 'Ukraine', 'RU' => 'Russie', 'TR' => 'Turquie', 'CA' => 'Canada',
+    'BR' => 'Brésil', 'MA' => 'Maroc', 'DZ' => 'Algérie', 'TN' => 'Tunisie', 'SN' => 'Sénégal',
+    'CI' => "Côte d'Ivoire", 'MG' => 'Madagascar', 'MU' => 'Maurice', 'IL' => 'Israël', 'IN' => 'Inde',
+    'CN' => 'Chine', 'HK' => 'Hong Kong', 'SG' => 'Singapour', 'JP' => 'Japon', 'VN' => 'Viêt Nam', 'AU' => 'Australie'
+  }.freeze
+
+  OPERATOR_FAMILIES = {
+    /\bgoogle\b/ => 'google', /\bamazon\b|\baws\b/ => 'amazon', /\bmicrosoft\b/ => 'microsoft',
+    /\borange\b/ => 'orange', /\bfree (sas|mobile|pro)\b|\bproxad\b/ => 'free', /\bbouygues\b/ => 'bouygues',
+    /\bsfr\b|radiotelephone/ => 'sfr', /\bovh/ => 'ovh', /\bscaleway\b|\bonline s ?a ?s\b/ => 'scaleway',
+    /\boracle\b/ => 'oracle', /\bzscaler\b/ => 'zscaler', /\bnetskope\b/ => 'netskope', /\bcloudflare\b/ => 'cloudflare'
+  }.freeze
+  LEGAL_FORMS = /\b(sas|sasu|sa|sarl|srl|gmbh|ag|bv|ltd|limited|llc|inc|corp|corporation|plc|epci|group|groupe)\b/.freeze
+
+  OPTIONS = [
+    ["Préparer le script qui pose une liste d'IP", "prépare le script qui pose une liste d'IP"],
+    ["Préparer le script qui suspend l'habilitation", "prépare le script qui suspend l'habilitation"],
+    ['Rédiger le mail au client', 'rédige le mail au client']
+  ].freeze
+
+  Outage = AgsInbox::Outage
+  OutOfTime = AgsInbox::OutOfTime
+  Deadline = AgsInbox::Deadline
+  Navette = AgsInbox::Navette
+  Report = AgsInbox::Report
+  Text = AgsInbox::Text
+
+  class Expired < StandardError; end
+  class TooManyRows < StandardError; end
+
+  module Clock
+    module_function
+
+    def now
+      forced = ENV['UNFILTERED_CALLS_NOW'].to_s
+      forced.empty? ? Time.now : Time.iso8601(forced)
+    end
+
+    def iso(time)
+      time.utc.iso8601
+    end
+
+    def display(iso)
+      Time.iso8601(iso).getlocal.strftime('%d/%m/%Y à %H:%M')
+    end
+  end
+
+  class Production
+    POPULATION = <<~SQL
+      SELECT ar.external_id, ar.api
+      FROM public.authorization_requests ar
+      LEFT JOIN public.authorization_request_security_settings s ON s.authorization_request_id = ar.id
+      WHERE ar.status = 'validated' AND ar.suspended_at IS NULL
+        AND (s.allowed_ips IS NULL OR s.allowed_ips = '#{EMPTY_LIST}')
+        AND EXISTS (
+          SELECT 1 FROM public.tokens t
+          WHERE t.authorization_request_model_id = ar.id AND t.blacklisted_at IS NULL AND t.exp > extract(epoch from now()))
+        AND NOT EXISTS (
+          SELECT 1 FROM public.editor_delegations d JOIN public.editors e ON e.id = d.editor_id
+          WHERE d.authorization_request_id = ar.id AND d.revoked_at IS NULL AND e.allowed_ips <> '#{EMPTY_LIST}')
+    SQL
+    COMMON_LISTS = 'SELECT e.allowed_ips, count(*) AS n FROM public.editors e GROUP BY 1 ORDER BY n DESC LIMIT 5'
+
+    def initialize(deadline)
+      @deadline = deadline
+    end
+
+    def population
+      unless ask(COMMON_LISTS).any? { |list, _| list == EMPTY_LIST }
+        raise "l'étiquette d'une liste d'IP vide a changé dans outis : corriger EMPTY_LIST"
+      end
+
+      found = ask(POPULATION).to_h
+      raise 'outis rend une population vide, sans doute à tort' if found.empty?
+
+      readable, unreadable = found.partition { |id, _| id.to_s.match?(/\A[A-Za-z0-9-]{1,40}\z/) }
+      Report.warning("#{unreadable.size} habilitations sans numéro DataPass, non suivies") if unreadable.any?
+      readable.to_h
+    rescue Expired, TooManyRows => e
+      raise Outage, "population non lue : #{e.message}"
+    end
+
+    def calls(ids, from, to)
+      ask(<<~SQL)
+        SELECT ar.external_id, l.ip, min(l.timestamp) AS first, max(l.timestamp) AS last, count(*) AS n
+        FROM public.access_logs l
+        JOIN public.tokens t ON t.id = l.token_id
+        JOIN public.authorization_requests ar ON ar.id = t.authorization_request_model_id
+        WHERE l.timestamp >= '#{Clock.iso(from)}' AND l.timestamp < '#{Clock.iso(to)}'
+          AND l.ip IS NOT NULL AND ar.external_id IN (#{ids.map { |id| "'#{id}'" }.join(',')})
+        GROUP BY 1, 2
+      SQL
+    end
+
+    private
+
+    def ask(sql)
+      raise OutOfTime if @deadline.reached?
+
+      output, error, status = Open3.capture3('outis-sql', '--json', '--source', SOURCE, sql)
+      case status.exitstatus
+      when 0 then rows(output)
+      when 3 then raise TooManyRows, 'trop de lignes'
+      when 2 then raise error.include?('did not answer the query') ? Expired.new('requête expirée') : Outage.new('outis injoignable')
+      else refuse(error)
+      end
+    end
+
+    def rows(output)
+      result = JSON.parse(output)
+      raise TooManyRows, 'trop de lignes' if result.fetch('truncated')
+
+      result.fetch('rows')
+    rescue JSON::ParserError
+      raise Outage, 'outis répond un contenu illisible'
+    end
+
+    def refuse(error)
+      message = error.strip[0, 300]
+      raise Expired, 'requête expirée' if message.match?(/timeout|timed out|expired query|canceling statement|took too long|database error is hidden/i)
+      raise Outage, "outis : #{message}" if message.match?(/busy|unreachable|\b50[234]\b/i)
+
+      raise "outis refuse la requête : #{message}"
+    end
+  end
+
+  Place = Struct.new(:operator, :country) do
+    def family
+      return if operator.nil?
+
+      name = operator.unicode_normalize(:nfd).gsub(/\p{Mn}/, '').downcase.gsub(/[^a-z0-9]+/, ' ')
+      OPERATOR_FAMILIES.each { |pattern, family| return family if name.match?(pattern) }
+      bare = name.gsub(LEGAL_FORMS, ' ').squeeze(' ').strip
+      bare.empty? ? name.strip : bare
+    end
+
+    def territory
+      FRENCH_TERRITORIES.include?(country) ? 'FR' : country
+    end
+
+    def foreign?
+      !country.nil? && territory != 'FR'
+    end
+
+    def operator_label
+      operator || 'réseau inconnu'
+    end
+
+    def country_label
+      country.nil? ? 'pays inconnu' : COUNTRIES.fetch(territory, country)
+    end
+  end
+
+  class Atlas
+    def initialize(directory)
+      @directory = directory
+      @path = File.join(directory, 'places.json')
+    end
+
+    def open
+      FileUtils.mkdir_p(@directory)
+      DATABASES.each_key { |name| download(name) if outdated?(name) }
+      DATABASES.each { |name, field| raise Outage, "base #{name} absente ou illisible" if read(name, KNOWN_ADDRESS, field).nil? }
+      stored = File.exist?(@path) ? JSON.parse(File.read(@path)) : {}
+      @places = stored['build'] == build ? stored.fetch('places') : {}
+    end
+
+    def place(address)
+      Place.new(*(@places[address] ||= DATABASES.map { |name, field| read(name, address, field) }))
+    end
+
+    def save
+      write(@path, JSON.generate(build: build, places: @places)) if @places
+    end
+
+    private
+
+    def build
+      @build ||= DATABASES.keys.map { |name| Digest::SHA256.file(File.join(@directory, name)).hexdigest[0, 16] }.join('-')
+    end
+
+    def outdated?(name)
+      path = File.join(@directory, name)
+      !File.exist?(path) || Time.now - File.mtime(path) > DATABASES_MAX_AGE
+    end
+
+    def download(name)
+      fresh = "#{name}.new"
+      path = File.join(@directory, fresh)
+      Report.progress("téléchargement de #{name}")
+      fetched = system('curl', '-fsSL', '--max-time', '60', '-o', path, "#{DATABASES_URL}/#{name}", err: File::NULL)
+      return File.rename(path, File.join(@directory, name)) if fetched && read(fresh, KNOWN_ADDRESS, DATABASES.fetch(name))
+
+      FileUtils.rm_f(path)
+      Report.warning("base #{name} non mise à jour")
+    end
+
+    def read(name, address, field)
+      output, = Open3.capture2e('mmdblookup', '--file', File.join(@directory, name), '--ip', address.to_s, *field)
+      value = output.b.force_encoding(Encoding::UTF_8).scrub('')[/^\s*"(.*)" <utf8_string>/, 1]
+      Text.plain(value) if value
+    end
+
+    def write(path, content)
+      File.write("#{path}.new", content)
+      File.rename("#{path}.new", path)
+    end
+  end
+
+  class Habilitation
+    attr_reader :id, :data
+
+    def initialize(id, data)
+      @id = id
+      @data = data
+      data['ips'] ||= {}
+      data['news'] ||= []
+    end
+
+    def key
+      "#{KEY_PREFIX}datapass-#{id}"
+    end
+
+    def enter(api, previous_run, now)
+      data['api'] = api
+      return if data['watched_at'] && previous_run && data['watched_at'] >= previous_run
+
+      data['baseline_until'] = previous_run || Clock.iso(now)
+      data['read_until'] ||= Clock.iso(now - HISTORY)
+    end
+
+    def watched(now)
+      data['watched_at'] = Clock.iso(now)
+    end
+
+    def read_until
+      Time.iso8601(data['read_until'])
+    end
+
+    def baseline_until
+      Time.iso8601(data['baseline_until'])
+    end
+
+    def learning?
+      read_until < baseline_until
+    end
+
+    def ips
+      data['ips']
+    end
+
+    def news
+      data['news']
+    end
+
+    def last_call
+      ips.values.map { |ip| ip['last'] }.max
+    end
+
+    def observe(rows, to, atlas)
+      learning = learning?
+      rows.sort_by { |row| Time.iso8601(row[1]) }.each { |address, first, last, count| see(address, first, last, count, atlas, learning) }
+      data['read_until'] = Clock.iso(to)
+    end
+
+    def unreported
+      news.reject { |entry| entry['reported'] }
+    end
+
+    def outdated?
+      return true if unreported.any?
+
+      data['reported_calls'] != calls && Clock.now - Time.iso8601(data['reported_at']) >= REFRESH_AFTER
+    end
+
+    def mark_reported
+      news.each { |entry| entry['reported'] = true }
+      data['reported_at'] = Clock.iso(Clock.now)
+      data['reported_calls'] = calls
+    end
+
+    def forget_reported
+      news.select! { |entry| !entry['reported'] }
+    end
+
+    def calls
+      news.sum { |entry| calls_since(entry) }
+    end
+
+    def calls_since(entry)
+      ips.fetch(entry['ip'])['n'] - entry['before']
+    end
+
+    private
+
+    def see(address, first, last, count, atlas, learning)
+      first, last = [first, last].map { |time| Clock.iso(Time.iso8601(time)) }
+      reasons = learning ? [] : reasons_for(address, first, atlas)
+      silent_since = last_call
+      ip = ips[address] ||= { 'first' => first, 'n' => 0 }
+      if reasons.any?
+        news.reject! { |entry| entry['ip'] == address }
+        news << { 'ip' => address, 'reasons' => reasons, 'at' => first, 'before' => ip['n'], 'silent_since' => silent_since }
+      end
+      ip['n'] += count
+      ip['last'] = [ip['last'], last].compact.max
+    end
+
+    def reasons_for(address, first, atlas)
+      return ['first_call'] if ips.empty?
+
+      silent = Time.iso8601(first) - Time.iso8601(last_call) >= SILENCE
+      [('silence' if silent), (novelty(atlas.place(address), atlas) unless ips.key?(address))].compact
+    end
+
+    def novelty(place, atlas)
+      known = ips.keys.map { |address| atlas.place(address) }.uniq
+      return 'country' if place.country && known.none? { |other| other.territory == place.territory }
+
+      same_operator = known.select { |other| other.family == place.family }
+      return 'operator' if same_operator.empty?
+
+      'pair' if place.country && same_operator.none? { |other| other.country.nil? || other.territory == place.territory }
+    end
+  end
+
+  class Memory
+    attr_reader :habilitations
+    attr_accessor :previous_run
+
+    def initialize(directory, dry_run)
+      @path = File.join(directory, 'unfiltered-calls.json')
+      @dry_run = dry_run
+      stored = File.exist?(@path) ? JSON.parse(File.read(@path)) : {}
+      @previous_run = stored['ran_at']
+      @habilitations = stored.fetch('habilitations', {})
+    end
+
+    def save
+      return if @dry_run
+
+      FileUtils.mkdir_p(File.dirname(@path))
+      File.write("#{@path}.new", JSON.generate(ran_at: previous_run, habilitations: habilitations))
+      File.rename("#{@path}.new", @path)
+    end
+  end
+
+  class Message
+    def initialize(habilitation, atlas)
+      @habilitation = habilitation
+      @atlas = atlas
+    end
+
+    def to_h
+      { title: title, description: description, links: links, options: OPTIONS.map(&:first), sentence: sentence }
+    end
+
+    def alarming?
+      foreign_country.any?
+    end
+
+    private
+
+    attr_reader :habilitation, :atlas
+
+    def name
+      "DataPass #{habilitation.id}"
+    end
+
+    def news
+      habilitation.news
+    end
+
+    def with(reason)
+      news.select { |entry| entry['reasons'].include?(reason) }
+    end
+
+    def place(entry)
+      atlas.place(entry['ip'])
+    end
+
+    def foreign_country
+      news.select { |entry| place(entry).foreign? && (entry['reasons'] & %w[country first_call]).any? }
+    end
+
+    def title
+      return "#{name} appelle depuis un nouveau pays : #{countries(foreign_country)}" if alarming?
+      return "#{name} appelle pour la première fois" if with('first_call').any?
+      return "#{name} appelle de nouveau, après #{silence} de silence" if with('silence').any?
+      return "#{name} appelle depuis un nouveau pays : #{countries(with('country'))}" if with('country').any?
+      return "#{name} appelle depuis un nouvel hébergeur : #{places(with('operator'))}" if with('operator').any?
+
+      "#{name} appelle depuis un nouvel endroit : #{places(news)}"
+    end
+
+    def countries(entries)
+      entries.map { |entry| place(entry).country_label }.uniq.join(', ')
+    end
+
+    def places(entries)
+      entries.map { |entry| "#{place(entry).operator_label} (#{place(entry).country_label})" }.uniq.first(3).join(', ')
+    end
+
+    def silence
+      days = with('silence').map { |entry| Time.iso8601(entry['at']) - Time.iso8601(entry['silent_since']) }.max / DAY
+      "#{(days / 30).floor} mois"
+    end
+
+    def description
+      [expected, facts.map { |fact| "- #{fact}" }.join("\n"), ips_table, note].join("\n\n")
+    end
+
+    def expected
+      return '**Vérifie vite : pays étranger jamais vu pour cette habilitation.** Un jeton volé donnerait le même signe.' if alarming?
+
+      "**Vérifie si ce changement est normal, puis classe.** Rien n'est bloqué : l'habilitation n'a pas de liste d'IP."
+    end
+
+    def facts
+      [
+        "**API** : #{api}",
+        "**Constat** : #{findings.join(' ; ')}",
+        "**Appels depuis ces IP** : #{Text.thousands(habilitation.calls)}, le premier le #{Clock.display(news.map { |entry| entry['at'] }.min)}",
+        "**Hébergeurs habituels** : #{usual_operators}"
+      ]
+    end
+
+    def api
+      habilitation.data['api'] == 'particulier' ? 'API Particulier' : 'API Entreprise'
+    end
+
+    def findings
+      [
+        ("premier appel connu en #{HISTORY / DAY / 30} mois d'historique" if with('first_call').any?),
+        ("aucun appel pendant #{silence}" if with('silence').any?),
+        ("pays jamais vu, #{countries(with('country'))}" if with('country').any?),
+        ("hébergeur jamais vu, #{places(with('operator'))}" if with('operator').any?),
+        ("hébergeur connu, mais jamais depuis ce pays, #{places(with('pair'))}" if with('pair').any?)
+      ].compact
+    end
+
+    def usual_operators
+      calls = habilitation.ips.each_with_object(Hash.new(0)) do |(address, ip), sums|
+        recent = news.find { |entry| entry['ip'] == address }
+        sums[atlas.place(address)] += recent ? recent['before'] : ip['n']
+      end
+      calls = calls.select { |_, count| count.positive? }.group_by { |place, _| [place.family, place.territory] }
+                   .map { |_, same| [same.max_by(&:last).first, same.sum(&:last)] }.sort_by { |_, count| -count }
+      return 'aucun' if calls.empty?
+
+      total = calls.sum(&:last)
+      shown = calls.first(LISTED_OPERATORS).map do |place, count|
+        "#{place.operator_label}, #{place.country_label} (#{share(count, total)})"
+      end
+      shown << "et #{calls.size - LISTED_OPERATORS} autres" if calls.size > LISTED_OPERATORS
+      shown.join(' ; ')
+    end
+
+    def share(count, total)
+      percent = (100.0 * count / total).round
+      percent.zero? ? '< 1 %' : "#{percent} %"
+    end
+
+    def ips_table
+      recent = news.sort_by { |entry| [place(entry).foreign? ? 0 : 1, entry['at']] }
+      rows = recent.first(LISTED_IPS).map do |entry|
+        "| `#{entry['ip']}` | #{place(entry).country_label} | #{place(entry).operator_label} | #{habilitation.calls_since(entry)} | #{Clock.display(entry['at'])} |"
+      end
+      rows << "| et #{recent.size - LISTED_IPS} autres | | | | |" if recent.size > LISTED_IPS
+      ['| IP nouvelle | Pays | Hébergeur | Appels | Premier |', '|---|---|---|---|---|', *rows].join("\n")
+    end
+
+    def note
+      "#{MARKER}. Le pays et l'hébergeur viennent de bases publiques, parfois fausses pour un cloud."
+    end
+
+    def links
+      host = habilitation.data['api'] == 'particulier' ? 'particulier' : 'entreprise'
+      [
+        "page|DataPass #{habilitation.id}|#{DATAPASS_URL}/#{habilitation.id}",
+        "link|Fiche admin|https://#{host}.api.gouv.fr/admin/habilitations?q%5Bexternal_id_eq%5D=#{habilitation.id}"
+      ]
+    end
+
+    def sentence
+      {
+        clauses: ["Pour #{name},", '{suite}.'],
+        words: { suite: { options: true, says: OPTIONS.to_h, empty: 'choisis la suite' } }
+      }
+    end
+  end
+
+  class Watch
+    def initialize(options)
+      @options = options
+      @deadline = Deadline.new
+      @now = Clock.now
+      @memory = Memory.new(options.fetch(:state_dir), options[:dry_run])
+      @atlas = Atlas.new(options.fetch(:state_dir))
+      @production = Production.new(@deadline)
+      @navette = Navette.new(**options.slice(:team, :target, :dry_run).merge(key_prefix: KEY_PREFIX, type: ITEM_TYPE, marker: MARKER))
+      @tally = Hash.new(0)
+      @expired = 0
+    end
+
+    def run
+      @atlas.open
+      enter_population
+      read_calls
+      publish
+      conclude
+    rescue OutOfTime
+      puts 'temps écoulé avant la lecture de la population'
+      75
+    rescue Outage => e
+      puts e.message
+      75
+    ensure
+      @atlas.save unless @options[:dry_run]
+    end
+
+    private
+
+    def enter_population
+      @watched = @production.population.map do |id, api|
+        habilitation = Habilitation.new(id, @memory.habilitations[id] ||= {})
+        habilitation.enter(api, @memory.previous_run, @now)
+        habilitation.watched(@now)
+        habilitation
+      end
+      @memory.previous_run = Clock.iso(@now)
+      @memory.save
+    end
+
+    def read_calls
+      groups = @watched.group_by { |habilitation| [habilitation.data['read_until'], habilitation.learning? ? habilitation.data['baseline_until'] : nil] }
+      groups.values.sort_by { |group| -group.size }.each do |group|
+        advance(group, group.size > LARGE_GROUP ? LARGE_GROUP_SPAN : SMALL_GROUP_SPAN)
+      end
+      warn_of_delay
+    rescue OutOfTime
+      warn_of_delay
+    end
+
+    def advance(group, span)
+      while (from = group.first.read_until) < (limit = limit_of(group.first))
+        return if @expired >= EXPIRED_QUERIES_PER_RUN
+
+        to = [from + span, limit].min
+        begin
+          observe(group, @production.calls(group.map(&:id), from, to), to)
+        rescue Expired, TooManyRows => e
+          @expired += 1 if e.instance_of?(Expired)
+          next span = [(to - from) / 2, HOUR].max if to - from > HOUR
+          return if group.one?
+
+          return group.each_slice((group.size / 2.0).ceil) { |half| advance(half, span) }
+        end
+      end
+    end
+
+    def limit_of(habilitation)
+      settled = Time.at((@now - SETTLING_TIME).to_i)
+      habilitation.learning? ? [habilitation.baseline_until, settled].min : settled
+    end
+
+    def observe(group, rows, to)
+      by_id = rows.group_by(&:first)
+      group.each { |habilitation| habilitation.observe(by_id.fetch(habilitation.id, []).map { |row| row.drop(1) }, to, @atlas) }
+      Report.progress("#{group.size} habilitations lues jusqu'au #{Clock.iso(to)}")
+      @progressed = true
+      @memory.save
+    end
+
+    def warn_of_delay
+      late = @watched.select { |habilitation| habilitation.read_until < @now - (2 * SETTLING_TIME) }
+      return if late.empty?
+      raise Outage, "aucun appel lu : requêtes expirées pour #{late.size} habilitations" unless @progressed
+
+      oldest = late.min_by(&:read_until)
+      Report.warning("appels non lus pour #{Text.count(late.size, 'habilitation')}, reprise au prochain passage (#{oldest.id} depuis le #{Clock.display(oldest.data['read_until'])})")
+    end
+
+    def publish
+      concerned = @watched.select { |habilitation| habilitation.news.any? }
+      return if concerned.empty?
+
+      items = @navette.items
+      refreshed, others = concerned.partition { |habilitation| items.dig(habilitation.key, 'status') == 'waiting' }
+      refreshed.each { |habilitation| refresh(habilitation) }
+      open_items(others.select { |habilitation| openable?(habilitation, items[habilitation.key]) }, items)
+    end
+
+    def openable?(habilitation, item)
+      return false unless item.nil? || item['status'] == 'done'
+
+      habilitation.forget_reported
+      habilitation.news.any?
+    end
+
+    def refresh(habilitation)
+      return unless habilitation.outdated? && @navette.written_by_job?(habilitation.key)
+
+      @tally[:refreshed] += 1 if post(habilitation, {})
+    end
+
+    def open_items(habilitations, items)
+      ordered = habilitations.sort_by { |habilitation| [Message.new(habilitation, @atlas).alarming? ? 0 : 1, habilitation.id] }
+      ordered.first(ITEMS_PER_RUN).each do |habilitation|
+        extra = { status: 'waiting', notify: Message.new(habilitation, @atlas).alarming? }
+        @tally[items[habilitation.key] ? :reopened : :created] += 1 if post(habilitation, extra)
+      end
+      @tally[:waiting] = [ordered.size - ITEMS_PER_RUN, 0].max
+      @memory.save
+    end
+
+    def post(habilitation, extra)
+      return Report.warning("temps écoulé : item de DataPass #{habilitation.id} au prochain passage") if @deadline.reached?
+
+      posted = @navette.post(habilitation.key, Message.new(habilitation, @atlas).to_h.merge(extra))
+      habilitation.mark_reported if posted
+      @memory.save
+      posted
+    end
+
+    def conclude
+      if Report.failures.any?
+        warn Report.failures.join("\n")
+        return 2
+      end
+      puts summary
+      1
+    end
+
+    def summary
+      labels = { created: 'créés', reopened: 'rouverts', refreshed: 'mis à jour', waiting: 'en attente du prochain passage' }
+      done = labels.select { |name, _| @tally[name].positive? }.map { |name, label| "#{@tally[name]} #{label}" }
+      done.empty? ? 'aucun changement' : "items : #{done.join(', ')}"
+    end
+  end
+
+  module CLI
+    USAGE = <<~TEXT
+      Usage: unfiltered-calls [OPTIONS]
+
+      Open one navette item per API habilitation without IP filtering that
+      calls from a network operator or a country never seen for it, for the
+      first time, or after #{SILENCE / DAY} days of silence. Another IP of a known
+      operator in a known country opens nothing. Read-only on production,
+      through outis; it blocks nothing and writes to no client.
+      Meant as the precheck of an ags job without agent: it does the whole
+      work, then exits 1 so that ags records a skip and runs nothing.
+
+      The habilitations are listed again at each run. One that enters the
+      list has its last #{HISTORY / DAY} days read first, without any item: the
+      first run therefore opens none. Each remembers how far its calls were
+      read, so a query that expires is retried on a shorter period and
+      never passes for an absence of calls.
+
+      Operators and countries come from public databases (ip-location-db),
+      kept in the state directory and downloaded again every #{DATABASES_MAX_AGE / DAY} days: no IP
+      leaves the machine. Requires mmdblookup (libmaxminddb) and outis-sql.
+
+      Exit status: 1 done, summary on stdout; 75 outis, navette or the
+      databases are unavailable; 2 or a stack trace: error, on stderr.
+
+      Options:
+    TEXT
+
+    module_function
+
+    def parse(arguments)
+      options = { team: 'dinum', target: Dir.pwd, state_dir: ENV['AGS_JOB_STATE_DIR'].to_s, dry_run: false }
+      parser(options).parse!(arguments)
+      abort 'unfiltered-calls: --state-dir or $AGS_JOB_STATE_DIR is required' if options[:state_dir].empty?
+      options
+    end
+
+    def parser(options)
+      OptionParser.new do |parser|
+        parser.banner = USAGE
+        parser.on('--team SLUG', 'navette team of the items (default dinum)') { |value| options[:team] = value }
+        parser.on('--target DIR', 'where a click on an item opens a session (default: current directory)') { |value| options[:target] = File.expand_path(value) }
+        parser.on('--state-dir DIR', 'memory of the job (default $AGS_JOB_STATE_DIR)') { |value| options[:state_dir] = value }
+        parser.on('--dry-run', 'print the posts, remember nothing') { options[:dry_run] = true }
+        parser.on('-h', '--help', 'show this help') { puts(parser) || exit }
+      end
+    end
+  end
+end
+
+exit UnfilteredCalls::Watch.new(UnfilteredCalls::CLI.parse(ARGV)).run if $PROGRAM_NAME == __FILE__

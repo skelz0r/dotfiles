@@ -1,0 +1,24 @@
+#!/usr/bin/env ruby
+require 'json'
+require 'time'
+directory = ENV.fetch('PRODUCTION')
+lines = ->(name) { File.exist?("#{directory}/#{name}") ? File.readlines("#{directory}/#{name}", chomp: true) : [] }
+fail_with = ->(code, message) { warn(message) || exit(code) }
+answer = ->(rows) { puts(JSON.generate(rows: rows, row_count: rows.size, truncated: false)) || exit }
+sql = ARGV.last
+
+fail_with.call(2, 'outis does not answer') if File.exist?("#{directory}/unreachable")
+answer.call([[lines.call('empty-list').first || '<TEXT_22d60779>', 9]]) if sql.include?('public.editors e GROUP BY')
+answer.call(lines.call('population').map(&:split)) unless sql.include?('access_logs')
+
+ids = sql[/external_id IN \(([^)]*)\)/, 1].scan(/[\w-]+/)
+from, to = sql.scan(/timestamp >?<?=? ?'([^']+)'/).flatten.map { |time| Time.iso8601(time) }
+expired = File.exist?("#{directory}/expired") || (ids & lines.call('expired-for')).any?
+fail_with.call(1, 'outis: refused: Metabase test timed out') if expired
+longest = lines.call('longest-period').first
+fail_with.call(3, 'outis: result truncated') if longest && to - from > longest.to_i
+
+calls = lines.call('calls').map(&:split).select { |id, _, at, _| ids.include?(id) && Time.iso8601(at) >= from && Time.iso8601(at) < to }
+answer.call(calls.group_by { |id, ip, _, _| [id, ip] }.map do |(id, ip), same|
+  [id, ip, same.map { |call| call[2] }.min, same.map { |call| call[2] }.max, same.sum { |call| call[3].to_i }]
+end)
