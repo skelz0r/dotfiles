@@ -38,6 +38,7 @@ and ignored (written here through \$AGS_STAGED_STATE_DIR). The first
 run records every pending review as ignored and dispatches nothing.
 
 Exit codes: 0 something to dispatch, 1 nothing (ags skips the run),
+75 GitHub unreachable or rate limited (ags skips while it lasts),
 2 error.
 
 Options:
@@ -48,6 +49,16 @@ EOF
 fail() {
   echo "review-watch: $*" >&2
   exit 2
+}
+
+fail_gh() {
+  local error
+  error="$(head -n 1 "$1")"
+  if grep -qiE 'HTTP (5[0-9][0-9]|429)|rate limit|timeout|timed out|connection (refused|reset)|could not resolve host|error connecting to' "$1"; then
+    echo "GitHub unreachable: $error"
+    exit 75
+  fi
+  fail "gh: $error"
 }
 
 requests_query() {
@@ -180,8 +191,8 @@ main() {
   { cat "$AGS_JOB_STATE_DIR/dispatched" "$AGS_JOB_STATE_DIR/ignored" 2> /dev/null || true; } \
     | sort -u | awk 'FILENAME == ARGV[1] { retried[$0] = 1; next } !($0 in retried)' "$retried" - > "$known"
 
-  requests="$(gh api graphql -f query="$(requests_query)" 2> "$WORK/gh.err")" || fail "gh: $(head -n 1 "$WORK/gh.err")"
-  received="$(gh api graphql -f query="$(received_query)" 2> "$WORK/gh.err")" || fail "gh: $(head -n 1 "$WORK/gh.err")"
+  requests="$(gh api graphql -f query="$(requests_query)" 2> "$WORK/gh.err")" || fail_gh "$WORK/gh.err"
+  received="$(gh api graphql -f query="$(received_query)" 2> "$WORK/gh.err")" || fail_gh "$WORK/gh.err"
 
   rows="$WORK/rows"
   {

@@ -244,6 +244,24 @@ inbox_posts() {
   assert_equal "$status" 1
 }
 
+@test "GitHub out of reach skips the run, and its request is handed over once it is back" {
+  request https://github.com/acme/app/pull/12 2026-11-20T10:00:00Z
+  cp "$STUB_DIR/gh" "$BATS_TEST_TMPDIR/gh-up"
+  stub gh "printf 'error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n' >&2; exit 1"
+  run run_job
+  assert_equal "$status" 75
+  cp "$BATS_TEST_TMPDIR/gh-up" "$STUB_DIR/gh"
+  run_job
+  wait_for_tabs 1
+  assert_equal "$(tabs_created | cut -f2)" "review-app-12"
+}
+
+@test "a GitHub refusal that is no outage still fails the job" {
+  stub gh "echo 'gh: Bad credentials (HTTP 401)' >&2; exit 1"
+  run precheck
+  assert_equal "$status" 2
+}
+
 @test "a request whose tab failed is handed over again, and its Claude gets it once" {
   export HERDR_DISPATCH_START_TIMEOUT_MS=8000
   echo agent_not_ready > "$FAKE_HERDR_WORLD/start_error"
