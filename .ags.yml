@@ -12,6 +12,7 @@ jobs:
     schedule: "*/10 * * * *"
     catch_up: never
     precheck: bin/review-watch
+    outage_tolerance: 6h
     prompt_file: .ags/review-watch.md
     command: review-tabs
 
