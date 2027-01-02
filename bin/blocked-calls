@@ -57,13 +57,13 @@ module BlockedCalls
     'authorization_request_suspended' => 'Sentry : suspendue'
   }.freeze
   OPTIONS = {
-    'ip_not_allowed' => ["Préparer le script qui autorise l'IP", "prépare le script qui autorise l'IP"],
-    'country_not_allowed' => ["Préparer le script qui autorise l'étranger", "prépare le script qui autorise l'étranger"],
-    'authorization_request_suspended' => ["Préparer le script qui réactive l'habilitation", "prépare le script qui réactive l'habilitation"]
+    'ip_not_allowed' => "Préparer le script qui autorise l'IP",
+    'country_not_allowed' => "Préparer le script qui autorise l'étranger",
+    'authorization_request_suspended' => "Préparer le script qui réactive l'habilitation"
   }.freeze
-  LIFT_OPTION = ["Préparer le script qui retire la liste d'IP", "prépare le script qui retire la liste d'IP"].freeze
-  EDITOR_OPTION = ["Préparer le script qui ajoute l'IP à l'éditeur", "prépare le script qui ajoute l'IP à l'éditeur"].freeze
-  MAIL_OPTION = ['Rédiger le mail au client', 'rédige le mail au client'].freeze
+  LIFT_OPTION = "Préparer le script qui retire la liste d'IP"
+  EDITOR_OPTION = "Préparer le script qui ajoute l'IP à l'éditeur"
+  MAIL_OPTION = 'Rédiger le mail au client'
 
   Outage = AgsInbox::Outage
   OutOfTime = AgsInbox::OutOfTime
@@ -371,7 +371,7 @@ module BlockedCalls
     end
 
     def to_h
-      { title: title, description: description, links: links, options: options.map(&:first), sentence: sentence }
+      { title: title, description: description, links: links, options: options }
     end
 
     private
@@ -462,13 +462,6 @@ module BlockedCalls
       choices << LIFT_OPTION if caller.reasons.include?('ip_not_allowed')
       choices << MAIL_OPTION
     end
-
-    def sentence
-      {
-        clauses: ["Pour #{caller.name},", '{suite}.'],
-        words: { suite: { options: true, says: options.to_h, empty: 'choisis la suite' } }
-      }
-    end
   end
 
   class BurstMessage
@@ -479,19 +472,13 @@ module BlockedCalls
     end
 
     def to_h
-      { title: title, description: description, links: [], options: [], status: 'unread', sentence: { clauses: ["Rien à faire ici : #{summary}."], words: {} } }
+      { title: title, description: description, links: [], options: [], status: 'unread' }
     end
 
     private
 
     def title
       @waiting.empty? ? 'Vague de blocages : tous les items sont créés' : "Vague de blocages : #{@waiting.size + @created} habilitations d'un coup"
-    end
-
-    def summary
-      return 'chaque habilitation bloquée a maintenant son item' if @waiting.empty?
-
-      "#{Text.count(@waiting.size, 'habilitation bloquée attend', 'habilitations bloquées attendent')} encore son item"
     end
 
     def description

@@ -50,7 +50,7 @@ module AgsInbox
       arguments = arguments_of(key, message)
       return puts(JSON.pretty_generate(arguments), '') || true if @dry_run
 
-      _, error, status = Open3.capture3(environment, 'navette', 'post', *arguments, stdin_data: JSON.generate(message.fetch(:sentence)))
+      _, error, status = Open3.capture3(environment, 'navette', 'post', *arguments)
       Report.failure("navette post #{key} : #{error.strip[0, 300]}") unless status.success?
       status.success?
     end
@@ -72,8 +72,7 @@ module AgsInbox
         *message.fetch(:links).flat_map { |link| ['--link', link] },
         *options.flat_map { |label| ['--option', label] },
         *(['--target', "dispatch:#{@target}"] if options.any?),
-        *('--notify' if message[:notify]),
-        '--sentence', '-'
+        *('--notify' if message[:notify])
       ]
     end
 

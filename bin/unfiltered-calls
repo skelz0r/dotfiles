@@ -64,9 +64,9 @@ module UnfilteredCalls
   LEGAL_FORMS = /\b(sas|sasu|sa|sarl|srl|gmbh|ag|bv|ltd|limited|llc|inc|corp|corporation|plc|epci|group|groupe)\b/.freeze
 
   OPTIONS = [
-    ["Préparer le script qui pose une liste d'IP", "prépare le script qui pose une liste d'IP"],
-    ["Préparer le script qui suspend l'habilitation", "prépare le script qui suspend l'habilitation"],
-    ['Rédiger le mail au client', 'rédige le mail au client']
+    "Préparer le script qui pose une liste d'IP",
+    "Préparer le script qui suspend l'habilitation",
+    'Rédiger le mail au client'
   ].freeze
 
   Outage = AgsInbox::Outage
@@ -403,7 +403,7 @@ module UnfilteredCalls
     end
 
     def to_h
-      { title: title, description: description, links: links, options: OPTIONS.map(&:first), sentence: sentence }
+      { title: title, description: description, links: links, options: OPTIONS }
     end
 
     def alarming?
@@ -531,13 +531,6 @@ module UnfilteredCalls
         "page|DataPass #{habilitation.id}|#{DATAPASS_URL}/#{habilitation.id}",
         "link|Fiche admin|https://#{host}.api.gouv.fr/admin/habilitations?q%5Bexternal_id_eq%5D=#{habilitation.id}"
       ]
-    end
-
-    def sentence
-      {
-        clauses: ["Pour #{name},", '{suite}.'],
-        words: { suite: { options: true, says: OPTIONS.to_h, empty: 'choisis la suite' } }
-      }
     end
   end
 
