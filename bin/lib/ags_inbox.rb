@@ -33,7 +33,7 @@ module AgsInbox
     end
 
     def items
-      output, status = Open3.capture2(environment, 'navette', 'items', '--json', '--team', @team, '--key-prefix', @key_prefix)
+      output, status = read('items', '--json', '--team', @team, '--key-prefix', @key_prefix)
       raise Outage, 'navette injoignable, items non lus' unless status.success?
 
       JSON.parse(output).each_with_object({}) { |item, index| index[item.fetch('key')] = item }
@@ -42,7 +42,7 @@ module AgsInbox
     end
 
     def written_by_job?(key)
-      output, status = Open3.capture2(environment, 'navette', 'show', key)
+      output, status = read('show', key)
       status.success? && output.include?(@marker)
     end
 
@@ -56,6 +56,12 @@ module AgsInbox
     end
 
     private
+
+    def read(*arguments)
+      output, notice, status = Open3.capture3(environment, 'navette', *arguments)
+      notice.each_line(chomp: true) { |line| Report.progress(line) }
+      [output, status]
+    end
 
     def arguments_of(key, message)
       options = message.fetch(:options)

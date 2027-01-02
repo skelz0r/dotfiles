@@ -3,6 +3,7 @@ require 'json'
 path = ENV.fetch('FAKE_NAVETTE_ITEMS')
 items = File.exist?(path) ? JSON.parse(File.read(path)) : {}
 command = ARGV.shift
+warn 'navette: serveur indisponible, nouvel essai' if File.exist?("#{path}.restarting")
 case command
 when 'items'
   puts JSON.generate(items.values)

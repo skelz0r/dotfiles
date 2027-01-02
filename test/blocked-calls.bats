@@ -266,6 +266,19 @@ set_item() {
   assert_contains "$stderr" "refuse le jeton"
 }
 
+@test "navette answering after a retry is no error, its notice kept in the log" {
+  export AGS_PRECHECK_LOG="$BATS_TEST_TMPDIR/log"
+  blocked 1 "DataPass 11111" 192.0.2.1 2026-12-30T18:00:00Z
+  watch_calls
+  blocked 1 "DataPass 11111" 192.0.2.2 2026-12-30T19:00:00Z
+  touch "$FAKE_NAVETTE_ITEMS.restarting"
+  watch_calls
+  assert_equal "$status" 1
+  assert_equal "$output" "items : 1 mis à jour"
+  assert_equal "$stderr" ""
+  assert_contains "$(cat "$AGS_PRECHECK_LOG")" "nouvel essai"
+}
+
 @test "a refused post is an error, retried at the next run" {
   blocked 1 "DataPass 11111" 192.0.2.1 2026-12-30T19:00:00Z
   touch "$FAKE_NAVETTE_ITEMS.down"
